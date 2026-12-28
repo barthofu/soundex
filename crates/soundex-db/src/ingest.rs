@@ -263,6 +263,9 @@ pub async fn upsert_mb_external_refs(
          SELECT u.id, u.artist_id, u.release_id, u.track_id, u.platform, u.external_id, u.url, u.ref_kind, 'musicbrainz', 'verified'
          FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[])
               AS u(id, artist_id, release_id, track_id, platform, external_id, url, ref_kind)
+         WHERE (u.artist_id IS NULL OR EXISTS (SELECT 1 FROM artists a WHERE a.id = u.artist_id))
+           AND (u.release_id IS NULL OR EXISTS (SELECT 1 FROM releases r WHERE r.id = u.release_id))
+           AND (u.track_id IS NULL OR EXISTS (SELECT 1 FROM tracks t WHERE t.id = u.track_id))
          ON CONFLICT (platform, external_id) DO UPDATE SET
            url = COALESCE(EXCLUDED.url, external_refs.url),
            updated_at = NOW()
