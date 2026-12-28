@@ -104,6 +104,26 @@ pub struct LookupMatch {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, FromRow)]
+pub struct CatalogStats {
+    pub artists: i64,
+    pub albums: i64,
+    pub tracks: i64,
+    pub external_refs: i64,
+}
+
+pub async fn get_catalog_stats(pool: &PgPool) -> Result<CatalogStats, sqlx::Error> {
+    sqlx::query_as::<_, CatalogStats>(
+        "SELECT
+            (SELECT COUNT(*) FROM artists WHERE status = 'verified') AS artists,
+            (SELECT COUNT(*) FROM releases WHERE status = 'verified') AS albums,
+            (SELECT COUNT(*) FROM tracks WHERE status = 'verified') AS tracks,
+            (SELECT COUNT(*) FROM external_refs WHERE status = 'verified') AS external_refs",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 #[derive(FromRow)]
 struct ArtistRow {
     id: Uuid,

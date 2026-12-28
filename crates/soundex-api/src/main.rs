@@ -17,8 +17,8 @@ use soundex_db::auth::{
     register_anonymous_client, revoke_api_token, sha256_hex, upsert_oauth_account,
 };
 use soundex_db::catalog::{
-    ArtistDetails, LookupMatch, ReleaseDetails, TrackDetails, get_artist_details,
-    get_release_details, get_track_details, lookup_ids,
+    ArtistDetails, CatalogStats, LookupMatch, ReleaseDetails, TrackDetails, get_artist_details,
+    get_catalog_stats, get_release_details, get_track_details, lookup_ids,
 };
 use soundex_db::submissions::{
     CreateSubmissionInput, SubmissionDto, SubmissionError, SubmissionOutcome, list_submissions,
@@ -56,6 +56,7 @@ struct AppState {
     ),
     paths(
         health,
+        catalog_stats,
         search_catalog,
         get_artist,
         get_album,
@@ -303,6 +304,21 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok",
         database,
     })
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/stats",
+    responses((status = 200, description = "Catalog item counts", body = CatalogStats))
+)]
+async fn catalog_stats(
+    State(state): State<AppState>,
+) -> Result<Json<CatalogStats>, (StatusCode, Json<ErrorResponse>)> {
+    let pool = require_db(&state)?;
+    let stats = get_catalog_stats(pool)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(stats))
 }
 
 #[utoipa::path(
@@ -816,6 +832,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app = Router::new()
         .route("/health", get(health))
+        .route("/v1/stats", get(catalog_stats))
         .route("/v1/search", get(search_catalog))
         .route("/v1/artists/{id}", get(get_artist))
         .route("/v1/albums/{id}", get(get_album))
