@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader as StdBufReader};
 use std::path::{Path, PathBuf};
 
@@ -51,11 +52,17 @@ enum Command {
         api_reload_url: Option<String>,
         #[arg(long)]
         force: bool,
+        /// Optional max records per dump file for fast test runs (also via SOUNDEX_INGEST_LIMIT)
+        #[arg(long, env = "SOUNDEX_INGEST_LIMIT")]
+        limit: Option<usize>,
     },
-    /// Ingest local MusicBrainz JSONL dumps (artist, release-group, recording)
+    /// Ingest local MusicBrainz JSONL dumps (artist, release-group, release, recording)
     Musicbrainz {
         #[arg(long)]
         dump_dir: PathBuf,
+        /// Optional max records per dump file for fast test runs (also via SOUNDEX_INGEST_LIMIT)
+        #[arg(long, env = "SOUNDEX_INGEST_LIMIT")]
+        limit: Option<usize>,
     },
     /// Ingest ListenBrainz popularity statistics (JSONL or TSV)
     Listenbrainz {
@@ -159,6 +166,29 @@ struct MbRecording {
     artist_credit: Vec<MbArtistCredit>,
     #[serde(default)]
     releases: Vec<MbRecordingRelease>,
+    #[serde(default)]
+    relations: Vec<MbRelation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbMediumTrack {
+    position: Option<i32>,
+    recording: Option<MbRecording>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbMedium {
+    position: Option<i32>,
+    #[serde(default)]
+    tracks: Vec<MbMediumTrack>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbRelease {
+    #[serde(rename = "release-group")]
+    release_group: Option<MbRecordingReleaseGroup>,
+    #[serde(default)]
+    media: Vec<MbMedium>,
     #[serde(default)]
     relations: Vec<MbRelation>,
 }
@@ -412,13 +442,141 @@ async fn ingest_mb_recordings_from_rx(
     Ok(total)
 }
 
-async fn stream_local_file_lines(path: &Path, tx: mpsc::Sender<String>) -> anyhow::Result<()> {
+fn dedup_tracks(batch: Vec<IngestTrack>) -> Vec<IngestTrack> {
+    let mut seen = HashSet::with_capacity(batch.len());
+    batch.into_iter().filter(|t| seen.insert(t.id)).collect()
+}
+
+fn dedup_track_artists(batch: Vec<IngestTrackArtist>) -> Vec<IngestTrackArtist> {
+    let mut seen = HashSet::with_capacity(batch.len());
+    batch
+        .into_iter()
+        .filter(|ta| seen.insert((ta.track_id, ta.artist_id, ta.role.clone())))
+        .collect()
+}
+
+fn dedup_refs(batch: Vec<IngestExternalRef>) -> Vec<IngestExternalRef> {
+    let mut seen = HashSet::with_capacity(batch.len());
+    batch
+        .into_iter()
+        .filter(|r| seen.insert((r.platform.clone(), r.external_id.clone())))
+        .collect()
+}
+
+async fn ingest_mb_releases_from_rx(
+    pool: &soundex_db::PgPool,
+    mut rx: mpsc::Receiver<String>,
+) -> anyhow::Result<usize> {
+    let mut tracks = Vec::with_capacity(BATCH_SIZE);
+    let mut track_artists = Vec::with_capacity(BATCH_SIZE * 2);
+    let mut release_tracks = Vec::with_capacity(BATCH_SIZE * 2);
+    let mut refs = Vec::with_capacity(BATCH_SIZE * 2);
+    let mut total_tracks = 0usize;
+
+    while let Some(line) = rx.recv().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<MbRelease>(&line) else {
+            continue;
+        };
+        let rg_id = parsed.release_group.as_ref().map(|rg| rg.id);
+        if let Some(release_id) = rg_id {
+            collect_url_refs(&parsed.relations, None, Some(release_id), None, &mut refs);
+        }
+
+        for medium in parsed.media {
+            let disc_number = medium.position.unwrap_or(1).max(1);
+            for mtrack in medium.tracks {
+                let Some(rec) = mtrack.recording else {
+                    continue;
+                };
+                let track_number = mtrack.position.unwrap_or(1).max(1);
+                refs.push(IngestExternalRef {
+                    id: Uuid::now_v7(),
+                    artist_id: None,
+                    release_id: None,
+                    track_id: Some(rec.id),
+                    platform: "musicbrainz".to_string(),
+                    external_id: rec.id.to_string(),
+                    url: Some(format!("https://musicbrainz.org/recording/{}", rec.id)),
+                    ref_kind: "canonical_id".to_string(),
+                });
+                collect_url_refs(&rec.relations, None, None, Some(rec.id), &mut refs);
+
+                for (idx, credit) in rec.artist_credit.iter().enumerate() {
+                    if let Some(artist) = &credit.artist {
+                        track_artists.push(IngestTrackArtist {
+                            track_id: rec.id,
+                            artist_id: artist.id,
+                            role: if idx == 0 { "main" } else { "featured" }.to_string(),
+                            position: idx as i32,
+                        });
+                    }
+                }
+                if let Some(release_id) = rg_id {
+                    release_tracks.push(IngestReleaseTrack {
+                        release_id,
+                        track_id: rec.id,
+                        disc_number,
+                        track_number,
+                    });
+                }
+                tracks.push(IngestTrack {
+                    id: rec.id,
+                    title: normalize_text(&rec.title),
+                    duration_ms: rec.length,
+                    isrc: rec.isrcs.into_iter().next().map(|s| s.trim().to_uppercase()),
+                    tags: top_tags(rec.tags),
+                });
+            }
+        }
+
+        if tracks.len() >= BATCH_SIZE {
+            let t = dedup_tracks(std::mem::take(&mut tracks));
+            let ta = dedup_track_artists(std::mem::take(&mut track_artists));
+            let rt = std::mem::take(&mut release_tracks);
+            let er = dedup_refs(std::mem::take(&mut refs));
+            upsert_mb_tracks(pool, &t).await?;
+            upsert_track_artists(pool, &ta).await?;
+            upsert_release_tracks(pool, &rt).await?;
+            upsert_mb_external_refs(pool, &er).await?;
+            total_tracks += t.len();
+        }
+    }
+
+    if !tracks.is_empty() || !refs.is_empty() {
+        let t = dedup_tracks(tracks);
+        let ta = dedup_track_artists(track_artists);
+        let er = dedup_refs(refs);
+        upsert_mb_tracks(pool, &t).await?;
+        upsert_track_artists(pool, &ta).await?;
+        upsert_release_tracks(pool, &release_tracks).await?;
+        upsert_mb_external_refs(pool, &er).await?;
+        total_tracks += t.len();
+    }
+
+    Ok(total_tracks)
+}
+
+async fn stream_local_file_lines(
+    path: &Path,
+    tx: mpsc::Sender<String>,
+    limit: Option<usize>,
+) -> anyhow::Result<()> {
     let file = File::open(path).await?;
     let mut lines = BufReader::new(file).lines();
+    let mut sent = 0usize;
     while let Some(line) = lines.next_line().await? {
+        if let Some(max) = limit
+            && sent >= max
+        {
+            break;
+        }
         if tx.send(line).await.is_err() {
             break;
         }
+        sent += 1;
     }
     Ok(())
 }
@@ -428,8 +586,9 @@ async fn stream_remote_tar_xz_lines(
     url: &str,
     entry_suffix: &'static str,
     tx: mpsc::Sender<String>,
+    limit: Option<usize>,
 ) -> anyhow::Result<()> {
-    info!(url, entry_suffix, "Streaming remote MusicBrainz archive");
+    info!(url, entry_suffix, ?limit, "Streaming remote MusicBrainz archive");
     let response = client.get(url).send().await?.error_for_status()?;
     let byte_stream = response
         .bytes_stream()
@@ -445,7 +604,12 @@ async fn stream_remote_tar_xz_lines(
             let path = entry.path()?.to_string_lossy().to_string();
             if path == entry_suffix || path.ends_with(&format!("/{entry_suffix}")) {
                 let reader = StdBufReader::new(entry);
-                for line in reader.lines() {
+                for (sent, line) in reader.lines().enumerate() {
+                    if let Some(max) = limit
+                        && sent >= max
+                    {
+                        break;
+                    }
                     if tx.blocking_send(line?).is_err() {
                         break;
                     }
@@ -562,6 +726,7 @@ async fn run_sync(
     index_dir: &Path,
     api_reload_url: Option<&str>,
     force: bool,
+    limit: Option<usize>,
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .user_agent("soundex-ingest/0.1.0")
@@ -578,17 +743,20 @@ async fn run_sync(
         .trim()
         .to_string();
 
-    if !force && get_ingest_version(pool, "musicbrainz").await?.as_deref() == Some(latest.as_str()) {
+    if !force
+        && limit.is_none()
+        && get_ingest_version(pool, "musicbrainz").await?.as_deref() == Some(latest.as_str())
+    {
         info!(version = %latest, "MusicBrainz dump already up-to-date; skipping sync");
         return Ok(());
     }
 
-    info!(version = %latest, "Starting automated MusicBrainz sync");
+    info!(version = %latest, ?limit, "Starting automated MusicBrainz sync");
 
     let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
     let url = format!("{base}/{latest}/artist.tar.xz");
     let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(&client, &url, "mbdump/artist", tx),
+        stream_remote_tar_xz_lines(&client, &url, "mbdump/artist", tx, limit),
         ingest_mb_artists_from_rx(pool, rx)
     );
     stream_res?;
@@ -597,22 +765,35 @@ async fn run_sync(
     let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
     let url = format!("{base}/{latest}/release-group.tar.xz");
     let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(&client, &url, "mbdump/release-group", tx),
+        stream_remote_tar_xz_lines(&client, &url, "mbdump/release-group", tx, limit),
         ingest_mb_release_groups_from_rx(pool, rx)
     );
     stream_res?;
     info!(count = db_res?, "Synced MusicBrainz release-groups");
 
     let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+    let url = format!("{base}/{latest}/release.tar.xz");
+    let (stream_res, db_res) = tokio::join!(
+        stream_remote_tar_xz_lines(&client, &url, "mbdump/release", tx, limit),
+        ingest_mb_releases_from_rx(pool, rx)
+    );
+    stream_res?;
+    info!(tracks = db_res?, "Synced MusicBrainz releases & tracklists");
+
+    let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
     let url = format!("{base}/{latest}/recording.tar.xz");
     let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(&client, &url, "mbdump/recording", tx),
+        stream_remote_tar_xz_lines(&client, &url, "mbdump/recording", tx, limit),
         ingest_mb_recordings_from_rx(pool, rx)
     );
     stream_res?;
-    info!(count = db_res?, "Synced MusicBrainz recordings");
+    info!(count = db_res?, "Synced standalone MusicBrainz recordings");
 
-    set_ingest_version(pool, "musicbrainz", &latest).await?;
+    if limit.is_none() {
+        set_ingest_version(pool, "musicbrainz", &latest).await?;
+    } else {
+        info!("Test limit active (SOUNDEX_INGEST_LIMIT); skipping ingest_state version update");
+    }
 
     let indexed = rebuild_tantivy_index(pool, index_dir).await?;
     info!(indexed, ?index_dir, "Rebuilt Tantivy search index");
@@ -642,6 +823,7 @@ async fn main() -> anyhow::Result<()> {
             index_dir,
             api_reload_url,
             force,
+            limit,
         } => {
             run_sync(
                 &pool,
@@ -649,14 +831,15 @@ async fn main() -> anyhow::Result<()> {
                 &index_dir,
                 api_reload_url.as_deref(),
                 force,
+                limit,
             )
             .await?;
         }
-        Command::Musicbrainz { dump_dir } => {
+        Command::Musicbrainz { dump_dir, limit } => {
             if let Some(path) = resolve_dump_file(&dump_dir, "artist") {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
-                    stream_local_file_lines(&path, tx),
+                    stream_local_file_lines(&path, tx, limit),
                     ingest_mb_artists_from_rx(&pool, rx)
                 );
                 s?;
@@ -667,7 +850,7 @@ async fn main() -> anyhow::Result<()> {
             if let Some(path) = resolve_dump_file(&dump_dir, "release-group") {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
-                    stream_local_file_lines(&path, tx),
+                    stream_local_file_lines(&path, tx, limit),
                     ingest_mb_release_groups_from_rx(&pool, rx)
                 );
                 s?;
@@ -675,10 +858,19 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 warn!(?dump_dir, "No MusicBrainz release-group dump found");
             }
+            if let Some(path) = resolve_dump_file(&dump_dir, "release") {
+                let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+                let (s, d) = tokio::join!(
+                    stream_local_file_lines(&path, tx, limit),
+                    ingest_mb_releases_from_rx(&pool, rx)
+                );
+                s?;
+                info!(tracks = d?, ?path, "Ingested MusicBrainz releases");
+            }
             if let Some(path) = resolve_dump_file(&dump_dir, "recording") {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
-                    stream_local_file_lines(&path, tx),
+                    stream_local_file_lines(&path, tx, limit),
                     ingest_mb_recordings_from_rx(&pool, rx)
                 );
                 s?;
