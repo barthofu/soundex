@@ -1,0 +1,391 @@
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct IngestArtist {
+    pub id: Uuid,
+    pub name: String,
+    pub sort_name: Option<String>,
+    pub country: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IngestRelease {
+    pub id: Uuid,
+    pub title: String,
+    pub release_type: Option<String>,
+    pub release_date: Option<String>,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IngestTrack {
+    pub id: Uuid,
+    pub title: String,
+    pub duration_ms: Option<i32>,
+    pub isrc: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IngestTrackArtist {
+    pub track_id: Uuid,
+    pub artist_id: Uuid,
+    pub role: String,
+    pub position: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct IngestReleaseTrack {
+    pub release_id: Uuid,
+    pub track_id: Uuid,
+    pub disc_number: i32,
+    pub track_number: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct IngestExternalRef {
+    pub id: Uuid,
+    pub artist_id: Option<Uuid>,
+    pub release_id: Option<Uuid>,
+    pub track_id: Option<Uuid>,
+    pub platform: String,
+    pub external_id: String,
+    pub url: Option<String>,
+    pub ref_kind: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct IndexDocumentRow {
+    pub id: Uuid,
+    pub entity_type: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub isrc: Option<String>,
+    pub popularity: f64,
+}
+
+pub async fn upsert_mb_artists(pool: &PgPool, batch: &[IngestArtist]) -> Result<(), sqlx::Error> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = batch.iter().map(|a| a.id).collect();
+    let names: Vec<&str> = batch.iter().map(|a| a.name.as_str()).collect();
+    let sort_names: Vec<Option<&str>> = batch.iter().map(|a| a.sort_name.as_deref()).collect();
+    let countries: Vec<Option<&str>> = batch.iter().map(|a| a.country.as_deref()).collect();
+    let tags_json: Vec<serde_json::Value> = batch
+        .iter()
+        .map(|a| serde_json::Value::Array(a.tags.iter().cloned().map(serde_json::Value::String).collect()))
+        .collect();
+
+    sqlx::query(
+        "INSERT INTO artists (id, name, sort_name, country, tags, origin, status)
+         SELECT u.id, u.name, u.sort_name, u.country,
+                ARRAY(SELECT jsonb_array_elements_text(u.tags)),
+                'musicbrainz', 'verified'
+         FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::jsonb[])
+              AS u(id, name, sort_name, country, tags)
+         ON CONFLICT (id) DO UPDATE SET
+           name = EXCLUDED.name,
+           sort_name = EXCLUDED.sort_name,
+           country = EXCLUDED.country,
+           tags = EXCLUDED.tags,
+           updated_at = NOW()
+         WHERE artists.origin = 'musicbrainz'",
+    )
+    .bind(&ids)
+    .bind(&names)
+    .bind(&sort_names)
+    .bind(&countries)
+    .bind(&tags_json)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn upsert_mb_releases(pool: &PgPool, batch: &[IngestRelease]) -> Result<(), sqlx::Error> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = batch.iter().map(|r| r.id).collect();
+    let titles: Vec<&str> = batch.iter().map(|r| r.title.as_str()).collect();
+    let release_types: Vec<Option<&str>> = batch.iter().map(|r| r.release_type.as_deref()).collect();
+    let release_dates: Vec<Option<&str>> = batch.iter().map(|r| r.release_date.as_deref()).collect();
+    let cover_urls: Vec<Option<&str>> = batch.iter().map(|r| r.cover_url.as_deref()).collect();
+
+    sqlx::query(
+        "INSERT INTO releases (id, title, release_type, release_date, cover_url, origin, status)
+         SELECT u.id, u.title, u.release_type, u.release_date, u.cover_url, 'musicbrainz', 'verified'
+         FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[])
+              AS u(id, title, release_type, release_date, cover_url)
+         ON CONFLICT (id) DO UPDATE SET
+           title = EXCLUDED.title,
+           release_type = EXCLUDED.release_type,
+           release_date = EXCLUDED.release_date,
+           cover_url = COALESCE(EXCLUDED.cover_url, releases.cover_url),
+           updated_at = NOW()
+         WHERE releases.origin = 'musicbrainz'",
+    )
+    .bind(&ids)
+    .bind(&titles)
+    .bind(&release_types)
+    .bind(&release_dates)
+    .bind(&cover_urls)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn upsert_mb_tracks(pool: &PgPool, batch: &[IngestTrack]) -> Result<(), sqlx::Error> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = batch.iter().map(|t| t.id).collect();
+    let titles: Vec<&str> = batch.iter().map(|t| t.title.as_str()).collect();
+    let durations: Vec<Option<i32>> = batch.iter().map(|t| t.duration_ms).collect();
+    let isrcs: Vec<Option<&str>> = batch.iter().map(|t| t.isrc.as_deref()).collect();
+    let tags_json: Vec<serde_json::Value> = batch
+        .iter()
+        .map(|t| serde_json::Value::Array(t.tags.iter().cloned().map(serde_json::Value::String).collect()))
+        .collect();
+
+    sqlx::query(
+        "INSERT INTO tracks (id, title, duration_ms, isrc, tags, origin, status)
+         SELECT u.id, u.title, u.duration_ms, u.isrc,
+                ARRAY(SELECT jsonb_array_elements_text(u.tags)),
+                'musicbrainz', 'verified'
+         FROM UNNEST($1::uuid[], $2::text[], $3::integer[], $4::text[], $5::jsonb[])
+              AS u(id, title, duration_ms, isrc, tags)
+         ON CONFLICT (id) DO UPDATE SET
+           title = EXCLUDED.title,
+           duration_ms = COALESCE(EXCLUDED.duration_ms, tracks.duration_ms),
+           isrc = COALESCE(EXCLUDED.isrc, tracks.isrc),
+           tags = EXCLUDED.tags,
+           updated_at = NOW()
+         WHERE tracks.origin = 'musicbrainz'",
+    )
+    .bind(&ids)
+    .bind(&titles)
+    .bind(&durations)
+    .bind(&isrcs)
+    .bind(&tags_json)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn upsert_track_artists(
+    pool: &PgPool,
+    batch: &[IngestTrackArtist],
+) -> Result<(), sqlx::Error> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let track_ids: Vec<Uuid> = batch.iter().map(|x| x.track_id).collect();
+    let artist_ids: Vec<Uuid> = batch.iter().map(|x| x.artist_id).collect();
+    let roles: Vec<&str> = batch.iter().map(|x| x.role.as_str()).collect();
+    let positions: Vec<i32> = batch.iter().map(|x| x.position).collect();
+
+    sqlx::query(
+        "INSERT INTO track_artists (track_id, artist_id, role, position)
+         SELECT u.track_id, u.artist_id, u.role, u.position
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::integer[])
+              AS u(track_id, artist_id, role, position)
+         WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.id = u.track_id)
+           AND EXISTS (SELECT 1 FROM artists a WHERE a.id = u.artist_id)
+         ON CONFLICT (track_id, artist_id, role) DO UPDATE SET
+           position = EXCLUDED.position",
+    )
+    .bind(&track_ids)
+    .bind(&artist_ids)
+    .bind(&roles)
+    .bind(&positions)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn upsert_release_tracks(
+    pool: &PgPool,
+    batch: &[IngestReleaseTrack],
+) -> Result<(), sqlx::Error> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let release_ids: Vec<Uuid> = batch.iter().map(|x| x.release_id).collect();
+    let track_ids: Vec<Uuid> = batch.iter().map(|x| x.track_id).collect();
+    let disc_numbers: Vec<i32> = batch.iter().map(|x| x.disc_number).collect();
+    let track_numbers: Vec<i32> = batch.iter().map(|x| x.track_number).collect();
+
+    sqlx::query(
+        "INSERT INTO release_tracks (release_id, track_id, disc_number, track_number)
+         SELECT u.release_id, u.track_id, u.disc_number, u.track_number
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::integer[], $4::integer[])
+              AS u(release_id, track_id, disc_number, track_number)
+         WHERE EXISTS (SELECT 1 FROM releases r WHERE r.id = u.release_id)
+           AND EXISTS (SELECT 1 FROM tracks t WHERE t.id = u.track_id)
+         ON CONFLICT (release_id, track_id, disc_number, track_number) DO NOTHING",
+    )
+    .bind(&release_ids)
+    .bind(&track_ids)
+    .bind(&disc_numbers)
+    .bind(&track_numbers)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn upsert_mb_external_refs(
+    pool: &PgPool,
+    batch: &[IngestExternalRef],
+) -> Result<(), sqlx::Error> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = batch.iter().map(|x| x.id).collect();
+    let artist_ids: Vec<Option<Uuid>> = batch.iter().map(|x| x.artist_id).collect();
+    let release_ids: Vec<Option<Uuid>> = batch.iter().map(|x| x.release_id).collect();
+    let track_ids: Vec<Option<Uuid>> = batch.iter().map(|x| x.track_id).collect();
+    let platforms: Vec<&str> = batch.iter().map(|x| x.platform.as_str()).collect();
+    let external_ids: Vec<&str> = batch.iter().map(|x| x.external_id.as_str()).collect();
+    let urls: Vec<Option<&str>> = batch.iter().map(|x| x.url.as_deref()).collect();
+    let ref_kinds: Vec<&str> = batch.iter().map(|x| x.ref_kind.as_str()).collect();
+
+    sqlx::query(
+        "INSERT INTO external_refs (id, artist_id, release_id, track_id, platform, external_id, url, ref_kind, origin, status)
+         SELECT u.id, u.artist_id, u.release_id, u.track_id, u.platform, u.external_id, u.url, u.ref_kind, 'musicbrainz', 'verified'
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[])
+              AS u(id, artist_id, release_id, track_id, platform, external_id, url, ref_kind)
+         ON CONFLICT (platform, external_id) DO UPDATE SET
+           url = COALESCE(EXCLUDED.url, external_refs.url),
+           updated_at = NOW()
+         WHERE external_refs.origin = 'musicbrainz'",
+    )
+    .bind(&ids)
+    .bind(&artist_ids)
+    .bind(&release_ids)
+    .bind(&track_ids)
+    .bind(&platforms)
+    .bind(&external_ids)
+    .bind(&urls)
+    .bind(&ref_kinds)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn update_popularity_scores(
+    pool: &PgPool,
+    table: &str,
+    batch: &[(Uuid, f64)],
+) -> Result<u64, sqlx::Error> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<Uuid> = batch.iter().map(|(id, _)| *id).collect();
+    let scores: Vec<f64> = batch.iter().map(|(_, s)| *s).collect();
+
+    let sql = match table {
+        "artists" => {
+            "UPDATE artists a SET popularity_score = u.score, updated_at = NOW()
+             FROM UNNEST($1::uuid[], $2::double precision[]) AS u(id, score)
+             WHERE a.id = u.id"
+        }
+        "releases" => {
+            "UPDATE releases r SET popularity_score = u.score, updated_at = NOW()
+             FROM UNNEST($1::uuid[], $2::double precision[]) AS u(id, score)
+             WHERE r.id = u.id"
+        }
+        "tracks" => {
+            "UPDATE tracks t SET popularity_score = u.score, updated_at = NOW()
+             FROM UNNEST($1::uuid[], $2::double precision[]) AS u(id, score)
+             WHERE t.id = u.id"
+        }
+        _ => return Ok(0),
+    };
+
+    let res = sqlx::query(sql)
+        .bind(&ids)
+        .bind(&scores)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn get_ingest_version(pool: &PgPool, source: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>("SELECT version FROM ingest_state WHERE source = $1")
+        .bind(source)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn set_ingest_version(
+    pool: &PgPool,
+    source: &str,
+    version: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO ingest_state (source, version, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (source) DO UPDATE SET
+           version = EXCLUDED.version,
+           updated_at = NOW()",
+    )
+    .bind(source)
+    .bind(version)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn fetch_index_documents_page(
+    pool: &PgPool,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<IndexDocumentRow>, sqlx::Error> {
+    sqlx::query_as::<_, IndexDocumentRow>(
+        "SELECT id, entity_type, title, artist, album, isrc, popularity FROM (
+            SELECT a.id, 'artist' AS entity_type, a.name AS title,
+                   NULL::text AS artist, NULL::text AS album, NULL::text AS isrc,
+                   a.popularity_score AS popularity
+            FROM artists a WHERE a.status = 'verified'
+            UNION ALL
+            SELECT r.id, 'album' AS entity_type, r.title,
+                   (SELECT ar.name FROM release_tracks rt
+                    JOIN track_artists ta ON ta.track_id = rt.track_id
+                    JOIN artists ar ON ar.id = ta.artist_id
+                    WHERE rt.release_id = r.id
+                    ORDER BY ta.position ASC LIMIT 1) AS artist,
+                   NULL::text AS album, NULL::text AS isrc,
+                   r.popularity_score AS popularity
+            FROM releases r WHERE r.status = 'verified'
+            UNION ALL
+            SELECT t.id, 'track' AS entity_type, t.title,
+                   (SELECT string_agg(ar.name, ', ' ORDER BY ta.position ASC)
+                    FROM track_artists ta
+                    JOIN artists ar ON ar.id = ta.artist_id
+                    WHERE ta.track_id = t.id) AS artist,
+                   (SELECT rl.title FROM release_tracks rt
+                    JOIN releases rl ON rl.id = rt.release_id
+                    WHERE rt.track_id = t.id
+                    ORDER BY rl.popularity_score DESC LIMIT 1) AS album,
+                   t.isrc,
+                   t.popularity_score AS popularity
+            FROM tracks t WHERE t.status = 'verified'
+         ) docs
+         ORDER BY id
+         LIMIT $1 OFFSET $2",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}

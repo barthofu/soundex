@@ -2,9 +2,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
-use tantivy::schema::{FAST, STORED, STRING, Schema, TEXT, Value};
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, doc};
+use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery};
+use tantivy::schema::{FAST, IndexRecordOption, STORED, STRING, Schema, TEXT, Value};
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 use utoipa::ToSchema;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -110,6 +110,7 @@ impl SearchEngine {
     }
 
     pub fn index_hit(&self, writer: &IndexWriter, hit: &SearchHit) -> anyhow::Result<()> {
+        writer.delete_term(Term::from_field_text(self.f_id, hit.id.as_str()));
         let mut document = doc!(
             self.f_id => hit.id.as_str(),
             self.f_type => hit.entity_type.as_str(),
@@ -134,13 +135,31 @@ impl SearchEngine {
         Ok(())
     }
 
-    pub fn search(&self, query_str: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+    pub fn search(
+        &self,
+        query_str: &str,
+        entity_type: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SearchHit>> {
         let searcher = self.reader.searcher();
         let parser = QueryParser::for_index(
             &self.index,
             vec![self.f_title, self.f_artist, self.f_album, self.f_isrc],
         );
-        let query = parser.parse_query(query_str)?;
+        let text_query = parser.parse_query(query_str)?;
+        let query: Box<dyn Query> = match entity_type {
+            Some(kind) if !kind.is_empty() && kind != "all" => {
+                let type_query = TermQuery::new(
+                    Term::from_field_text(self.f_type, kind),
+                    IndexRecordOption::Basic,
+                );
+                Box::new(BooleanQuery::new(vec![
+                    (Occur::Must, text_query),
+                    (Occur::Must, Box::new(type_query)),
+                ]))
+            }
+            _ => text_query,
+        };
         let top_docs = searcher.search(&query, &TopDocs::with_limit(limit))?;
 
         let mut results = Vec::with_capacity(top_docs.len());
@@ -204,9 +223,10 @@ mod tests {
         writer.commit()?;
         engine.reload()?;
 
-        let hits = engine.search("Slowdive Spanish", 10)?;
+        let hits = engine.search("Slowdive Spanish", Some("track"), 10)?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Spanish Air");
+        assert!(engine.search("Slowdive", Some("artist"), 10)?.is_empty());
         Ok(())
     }
 }

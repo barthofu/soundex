@@ -30,11 +30,32 @@ services:
       SOUNDEX_PORT: 8080
       SOUNDEX_INDEX_DIR: /data/tantivy
       SOUNDEX_WEB_DIST: /app/web/dist
+      SOUNDEX_INTERNAL_TOKEN: ${SOUNDEX_INTERNAL_TOKEN:-}
       RUST_LOG: info,soundex_api=info
     ports:
       - "8080:8080"
     volumes:
       - soundex_data:/data
+
+  ingest-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-soundex}:${POSTGRES_PASSWORD:-soundex}@postgres:5432/${POSTGRES_DB:-soundex}
+      SOUNDEX_INDEX_DIR: /data/tantivy
+      SOUNDEX_API_RELOAD_URL: http://api:8080/internal/reload-index
+      SOUNDEX_INTERNAL_TOKEN: ${SOUNDEX_INTERNAL_TOKEN:-}
+      RUST_LOG: info,soundex_ingest=info
+    volumes:
+      - soundex_data:/data
+    command: ["sh", "-c", "while true; do soundex-ingest sync || true; sleep 86400; done"]
 
 volumes:
   soundex_pgdata:

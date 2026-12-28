@@ -1,3 +1,6 @@
+pub mod catalog;
+pub mod ingest;
+
 pub use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 

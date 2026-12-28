@@ -8,7 +8,9 @@ license.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+soundex-core = { path = "../soundex-core" }
 sqlx.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+utoipa.workspace = true
 uuid.workspace = true

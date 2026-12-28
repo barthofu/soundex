@@ -8,7 +8,17 @@ license.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 dotenvy.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+soundex-core = { path = "../soundex-core" }
+soundex-db = { path = "../soundex-db" }
 soundex-search = { path = "../soundex-search" }
+tar.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
+xz2.workspace = true

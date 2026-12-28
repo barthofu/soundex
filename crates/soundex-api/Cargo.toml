@@ -11,6 +11,7 @@ chrono.workspace = true
 dotenvy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+soundex-core = { path = "../soundex-core" }
 soundex-db = { path = "../soundex-db" }
 soundex-search = { path = "../soundex-search" }
 tokio.workspace = true
