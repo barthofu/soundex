@@ -289,17 +289,18 @@ async fn ingest_mb_artists_from_rx(
         });
 
         if artists.len() >= BATCH_SIZE {
+            let er = dedup_refs(std::mem::take(&mut refs));
             upsert_mb_artists(pool, &artists).await?;
-            upsert_mb_external_refs(pool, &refs).await?;
+            upsert_mb_external_refs(pool, &er).await?;
             total += artists.len();
             artists.clear();
-            refs.clear();
         }
     }
 
     if !artists.is_empty() {
+        let er = dedup_refs(refs);
         upsert_mb_artists(pool, &artists).await?;
-        upsert_mb_external_refs(pool, &refs).await?;
+        upsert_mb_external_refs(pool, &er).await?;
         total += artists.len();
     }
 
@@ -344,17 +345,18 @@ async fn ingest_mb_release_groups_from_rx(
         });
 
         if releases.len() >= BATCH_SIZE {
+            let er = dedup_refs(std::mem::take(&mut refs));
             upsert_mb_releases(pool, &releases).await?;
-            upsert_mb_external_refs(pool, &refs).await?;
+            upsert_mb_external_refs(pool, &er).await?;
             total += releases.len();
             releases.clear();
-            refs.clear();
         }
     }
 
     if !releases.is_empty() {
+        let er = dedup_refs(refs);
         upsert_mb_releases(pool, &releases).await?;
-        upsert_mb_external_refs(pool, &refs).await?;
+        upsert_mb_external_refs(pool, &er).await?;
         total += releases.len();
     }
 
@@ -420,24 +422,27 @@ async fn ingest_mb_recordings_from_rx(
         });
 
         if tracks.len() >= BATCH_SIZE {
-            upsert_mb_tracks(pool, &tracks).await?;
-            upsert_track_artists(pool, &track_artists).await?;
-            upsert_release_tracks(pool, &release_tracks).await?;
-            upsert_mb_external_refs(pool, &refs).await?;
-            total += tracks.len();
-            tracks.clear();
-            track_artists.clear();
-            release_tracks.clear();
-            refs.clear();
+            let t = dedup_tracks(std::mem::take(&mut tracks));
+            let ta = dedup_track_artists(std::mem::take(&mut track_artists));
+            let rt = std::mem::take(&mut release_tracks);
+            let er = dedup_refs(std::mem::take(&mut refs));
+            upsert_mb_tracks(pool, &t).await?;
+            upsert_track_artists(pool, &ta).await?;
+            upsert_release_tracks(pool, &rt).await?;
+            upsert_mb_external_refs(pool, &er).await?;
+            total += t.len();
         }
     }
 
     if !tracks.is_empty() {
-        upsert_mb_tracks(pool, &tracks).await?;
-        upsert_track_artists(pool, &track_artists).await?;
+        let t = dedup_tracks(tracks);
+        let ta = dedup_track_artists(track_artists);
+        let er = dedup_refs(refs);
+        upsert_mb_tracks(pool, &t).await?;
+        upsert_track_artists(pool, &ta).await?;
         upsert_release_tracks(pool, &release_tracks).await?;
-        upsert_mb_external_refs(pool, &refs).await?;
-        total += tracks.len();
+        upsert_mb_external_refs(pool, &er).await?;
+        total += t.len();
     }
 
     Ok(total)
