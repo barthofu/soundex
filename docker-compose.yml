@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-soundex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-soundex}
+      POSTGRES_DB: ${POSTGRES_DB:-soundex}
+    ports:
+      - "5432:5432"
+    volumes:
+      - soundex_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-soundex} -d ${POSTGRES_DB:-soundex}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-soundex}:${POSTGRES_PASSWORD:-soundex}@postgres:5432/${POSTGRES_DB:-soundex}
+      SOUNDEX_HOST: 0.0.0.0
+      SOUNDEX_PORT: 8080
+      SOUNDEX_INDEX_DIR: /data/tantivy
+      SOUNDEX_WEB_DIST: /app/web/dist
+      RUST_LOG: info,soundex_api=info
+    ports:
+      - "8080:8080"
+    volumes:
+      - soundex_data:/data
+
+volumes:
+  soundex_pgdata:
+  soundex_data:

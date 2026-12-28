@@ -1,0 +1,18 @@
+# Build artifacts
+/target
+**/*.rs.bk
+
+# Environment & local data
+.env
+.env.local
+/data
+*.log
+
+# Node / Web
+node_modules/
+web/dist/
+web/.vite/
+
+# Nix / Direnv
+.direnv/
+result
