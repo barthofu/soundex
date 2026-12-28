@@ -68,6 +68,18 @@ pub struct IndexDocumentRow {
 }
 
 pub async fn upsert_mb_artists(pool: &PgPool, batch: &[IngestArtist]) -> Result<(), sqlx::Error> {
+    upsert_artists_with_origin(pool, batch, "musicbrainz").await
+}
+
+pub async fn upsert_discogs_artists(pool: &PgPool, batch: &[IngestArtist]) -> Result<(), sqlx::Error> {
+    upsert_artists_with_origin(pool, batch, "discogs").await
+}
+
+async fn upsert_artists_with_origin(
+    pool: &PgPool,
+    batch: &[IngestArtist],
+    origin: &str,
+) -> Result<(), sqlx::Error> {
     if batch.is_empty() {
         return Ok(());
     }
@@ -84,7 +96,7 @@ pub async fn upsert_mb_artists(pool: &PgPool, batch: &[IngestArtist]) -> Result<
         "INSERT INTO artists (id, name, sort_name, country, tags, origin, status)
          SELECT u.id, u.name, u.sort_name, u.country,
                 ARRAY(SELECT jsonb_array_elements_text(u.tags)),
-                'musicbrainz', 'verified'
+                $6, 'verified'
          FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::jsonb[])
               AS u(id, name, sort_name, country, tags)
          ON CONFLICT (id) DO UPDATE SET
@@ -93,13 +105,14 @@ pub async fn upsert_mb_artists(pool: &PgPool, batch: &[IngestArtist]) -> Result<
            country = EXCLUDED.country,
            tags = EXCLUDED.tags,
            updated_at = NOW()
-         WHERE artists.origin = 'musicbrainz'",
+         WHERE artists.origin = $6",
     )
     .bind(&ids)
     .bind(&names)
     .bind(&sort_names)
     .bind(&countries)
     .bind(&tags_json)
+    .bind(origin)
     .execute(pool)
     .await?;
 
@@ -107,6 +120,21 @@ pub async fn upsert_mb_artists(pool: &PgPool, batch: &[IngestArtist]) -> Result<
 }
 
 pub async fn upsert_mb_releases(pool: &PgPool, batch: &[IngestRelease]) -> Result<(), sqlx::Error> {
+    upsert_releases_with_origin(pool, batch, "musicbrainz").await
+}
+
+pub async fn upsert_discogs_releases(
+    pool: &PgPool,
+    batch: &[IngestRelease],
+) -> Result<(), sqlx::Error> {
+    upsert_releases_with_origin(pool, batch, "discogs").await
+}
+
+async fn upsert_releases_with_origin(
+    pool: &PgPool,
+    batch: &[IngestRelease],
+    origin: &str,
+) -> Result<(), sqlx::Error> {
     if batch.is_empty() {
         return Ok(());
     }
@@ -118,7 +146,7 @@ pub async fn upsert_mb_releases(pool: &PgPool, batch: &[IngestRelease]) -> Resul
 
     sqlx::query(
         "INSERT INTO releases (id, title, release_type, release_date, cover_url, origin, status)
-         SELECT u.id, u.title, u.release_type, u.release_date, u.cover_url, 'musicbrainz', 'verified'
+         SELECT u.id, u.title, u.release_type, u.release_date, u.cover_url, $6, 'verified'
          FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[])
               AS u(id, title, release_type, release_date, cover_url)
          ON CONFLICT (id) DO UPDATE SET
@@ -127,13 +155,14 @@ pub async fn upsert_mb_releases(pool: &PgPool, batch: &[IngestRelease]) -> Resul
            release_date = EXCLUDED.release_date,
            cover_url = COALESCE(EXCLUDED.cover_url, releases.cover_url),
            updated_at = NOW()
-         WHERE releases.origin = 'musicbrainz'",
+         WHERE releases.origin = $6",
     )
     .bind(&ids)
     .bind(&titles)
     .bind(&release_types)
     .bind(&release_dates)
     .bind(&cover_urls)
+    .bind(origin)
     .execute(pool)
     .await?;
 
@@ -141,6 +170,18 @@ pub async fn upsert_mb_releases(pool: &PgPool, batch: &[IngestRelease]) -> Resul
 }
 
 pub async fn upsert_mb_tracks(pool: &PgPool, batch: &[IngestTrack]) -> Result<(), sqlx::Error> {
+    upsert_tracks_with_origin(pool, batch, "musicbrainz").await
+}
+
+pub async fn upsert_discogs_tracks(pool: &PgPool, batch: &[IngestTrack]) -> Result<(), sqlx::Error> {
+    upsert_tracks_with_origin(pool, batch, "discogs").await
+}
+
+async fn upsert_tracks_with_origin(
+    pool: &PgPool,
+    batch: &[IngestTrack],
+    origin: &str,
+) -> Result<(), sqlx::Error> {
     if batch.is_empty() {
         return Ok(());
     }
@@ -157,7 +198,7 @@ pub async fn upsert_mb_tracks(pool: &PgPool, batch: &[IngestTrack]) -> Result<()
         "INSERT INTO tracks (id, title, duration_ms, isrc, tags, origin, status)
          SELECT u.id, u.title, u.duration_ms, u.isrc,
                 ARRAY(SELECT jsonb_array_elements_text(u.tags)),
-                'musicbrainz', 'verified'
+                $6, 'verified'
          FROM UNNEST($1::uuid[], $2::text[], $3::integer[], $4::text[], $5::jsonb[])
               AS u(id, title, duration_ms, isrc, tags)
          ON CONFLICT (id) DO UPDATE SET
@@ -166,13 +207,14 @@ pub async fn upsert_mb_tracks(pool: &PgPool, batch: &[IngestTrack]) -> Result<()
            isrc = COALESCE(EXCLUDED.isrc, tracks.isrc),
            tags = EXCLUDED.tags,
            updated_at = NOW()
-         WHERE tracks.origin = 'musicbrainz'",
+         WHERE tracks.origin = $6",
     )
     .bind(&ids)
     .bind(&titles)
     .bind(&durations)
     .bind(&isrcs)
     .bind(&tags_json)
+    .bind(origin)
     .execute(pool)
     .await?;
 
@@ -246,6 +288,21 @@ pub async fn upsert_mb_external_refs(
     pool: &PgPool,
     batch: &[IngestExternalRef],
 ) -> Result<(), sqlx::Error> {
+    upsert_external_refs_with_origin(pool, batch, "musicbrainz").await
+}
+
+pub async fn upsert_discogs_external_refs(
+    pool: &PgPool,
+    batch: &[IngestExternalRef],
+) -> Result<(), sqlx::Error> {
+    upsert_external_refs_with_origin(pool, batch, "discogs").await
+}
+
+async fn upsert_external_refs_with_origin(
+    pool: &PgPool,
+    batch: &[IngestExternalRef],
+    origin: &str,
+) -> Result<(), sqlx::Error> {
     if batch.is_empty() {
         return Ok(());
     }
@@ -260,7 +317,7 @@ pub async fn upsert_mb_external_refs(
 
     sqlx::query(
         "INSERT INTO external_refs (id, artist_id, release_id, track_id, platform, external_id, url, ref_kind, origin, status)
-         SELECT u.id, u.artist_id, u.release_id, u.track_id, u.platform, u.external_id, u.url, u.ref_kind, 'musicbrainz', 'verified'
+         SELECT u.id, u.artist_id, u.release_id, u.track_id, u.platform, u.external_id, u.url, u.ref_kind, $9, 'verified'
          FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[])
               AS u(id, artist_id, release_id, track_id, platform, external_id, url, ref_kind)
          WHERE (u.artist_id IS NULL OR EXISTS (SELECT 1 FROM artists a WHERE a.id = u.artist_id))
@@ -269,7 +326,7 @@ pub async fn upsert_mb_external_refs(
          ON CONFLICT (platform, external_id) DO UPDATE SET
            url = COALESCE(EXCLUDED.url, external_refs.url),
            updated_at = NOW()
-         WHERE external_refs.origin = 'musicbrainz'",
+         WHERE external_refs.origin = $9",
     )
     .bind(&ids)
     .bind(&artist_ids)
@@ -279,6 +336,7 @@ pub async fn upsert_mb_external_refs(
     .bind(&external_ids)
     .bind(&urls)
     .bind(&ref_kinds)
+    .bind(origin)
     .execute(pool)
     .await?;
 

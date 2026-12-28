@@ -1,3 +1,5 @@
+mod discogs;
+
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader as StdBufReader};
 use std::path::{Path, PathBuf};
@@ -80,10 +82,14 @@ enum Command {
         #[arg(long, env = "SOUNDEX_INGEST_LIMIT")]
         limit: Option<usize>,
     },
-    /// Ingest a Discogs XML dump (Milestone 4)
+    /// Ingest Discogs XML / XML.GZ dumps (artists and/or releases)
     Discogs {
         #[arg(long)]
-        dump_path: PathBuf,
+        artists_xml: Option<PathBuf>,
+        #[arg(long)]
+        releases_xml: Option<PathBuf>,
+        #[arg(long, env = "SOUNDEX_INGEST_LIMIT")]
+        limit: Option<usize>,
     },
     /// Rebuild the Tantivy search index from PostgreSQL
     RebuildIndex {
@@ -951,8 +957,19 @@ async fn main() -> anyhow::Result<()> {
             let inserted = ingest_acoustid(&pool, &dump_path, limit).await?;
             info!(inserted, ?dump_path, "Ingested AcoustID Chromaprint fingerprints");
         }
-        Command::Discogs { dump_path } => {
-            info!(?dump_path, "Discogs ingestion will be implemented in Milestone 4");
+        Command::Discogs {
+            artists_xml,
+            releases_xml,
+            limit,
+        } => {
+            if let Some(path) = artists_xml {
+                let count = discogs::ingest_discogs_artists(&pool, &path, limit).await?;
+                info!(count, ?path, "Ingested Discogs artists");
+            }
+            if let Some(path) = releases_xml {
+                let count = discogs::ingest_discogs_releases(&pool, &path, limit).await?;
+                info!(count, ?path, "Ingested Discogs releases & tracks");
+            }
         }
         Command::RebuildIndex {
             index_dir,
