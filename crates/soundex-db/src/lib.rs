@@ -1,5 +1,7 @@
+pub mod auth;
 pub mod catalog;
 pub mod ingest;
+pub mod submissions;
 
 pub use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;

@@ -2104,6 +2104,7 @@ dependencies = [
  "axum",
  "chrono",
  "dotenvy",
+ "reqwest",
  "serde",
  "serde_json",
  "soundex-core",
@@ -2135,8 +2136,10 @@ name = "soundex-db"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "soundex-core",
  "sqlx",
  "thiserror 2.0.27",
