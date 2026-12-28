@@ -17,9 +17,10 @@ use soundex_db::auth::{
     register_anonymous_client, revoke_api_token, sha256_hex, upsert_oauth_account,
 };
 use soundex_db::catalog::{
-    ArtistDetails, CatalogStats, LookupMatch, ReleaseDetails, TrackDetails, get_artist_details,
-    get_catalog_stats, get_release_details, get_track_details, lookup_ids,
+    ArtistDetails, LookupMatch, ReleaseDetails, TrackDetails, get_artist_details,
+    get_release_details, get_track_details, lookup_ids,
 };
+use soundex_db::fingerprints::{FingerprintMatch, lookup_fingerprint};
 use soundex_db::submissions::{
     CreateSubmissionInput, SubmissionDto, SubmissionError, SubmissionOutcome, list_submissions,
     submit_proposal, vote_on_submission,
@@ -56,12 +57,12 @@ struct AppState {
     ),
     paths(
         health,
-        catalog_stats,
         search_catalog,
         get_artist,
         get_album,
         get_track,
         lookup_external_ids,
+        lookup_audio_fingerprint,
         register_anon,
         claim_anon,
         auth_config,
@@ -112,6 +113,18 @@ struct LookupIdsRequest {
 #[derive(Debug, Serialize, ToSchema)]
 struct LookupIdsResponse {
     matches: Vec<LookupMatch>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+struct LookupFingerprintRequest {
+    fingerprint: Vec<i32>,
+    duration_sec: i32,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct LookupFingerprintResponse {
+    matches: Vec<FingerprintMatch>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -308,21 +321,6 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 
 #[utoipa::path(
     get,
-    path = "/v1/stats",
-    responses((status = 200, description = "Catalog item counts", body = CatalogStats))
-)]
-async fn catalog_stats(
-    State(state): State<AppState>,
-) -> Result<Json<CatalogStats>, (StatusCode, Json<ErrorResponse>)> {
-    let pool = require_db(&state)?;
-    let stats = get_catalog_stats(pool)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(stats))
-}
-
-#[utoipa::path(
-    get,
     path = "/v1/search",
     params(SearchParams),
     responses(
@@ -432,6 +430,37 @@ async fn lookup_external_ids(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(LookupIdsResponse { matches }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/lookup/fingerprint",
+    request_body = LookupFingerprintRequest,
+    responses(
+        (status = 200, description = "Matching tracks by Chromaprint similarity", body = LookupFingerprintResponse),
+        (status = 400, description = "Invalid fingerprint", body = ErrorResponse)
+    )
+)]
+async fn lookup_audio_fingerprint(
+    State(state): State<AppState>,
+    Json(body): Json<LookupFingerprintRequest>,
+) -> Result<Json<LookupFingerprintResponse>, (StatusCode, Json<ErrorResponse>)> {
+    if body.fingerprint.len() < 8 || body.duration_sec <= 0 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "fingerprint (min 8 ints) and positive duration_sec are required",
+        ));
+    }
+    let pool = require_db(&state)?;
+    let matches = lookup_fingerprint(
+        pool,
+        &body.fingerprint,
+        body.duration_sec,
+        body.limit.unwrap_or(5),
+    )
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(LookupFingerprintResponse { matches }))
 }
 
 #[utoipa::path(
@@ -832,13 +861,13 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app = Router::new()
         .route("/health", get(health))
-        .route("/v1/stats", get(catalog_stats))
         .route("/v1/search", get(search_catalog))
         .route("/v1/artists/{id}", get(get_artist))
         .route("/v1/albums/{id}", get(get_album))
         .route("/v1/releases/{id}", get(get_album))
         .route("/v1/tracks/{id}", get(get_track))
         .route("/v1/lookup/ids", post(lookup_external_ids))
+        .route("/v1/lookup/fingerprint", post(lookup_audio_fingerprint))
         .route("/v1/clients/register-anonymous", post(register_anon))
         .route("/v1/clients/claim", post(claim_anon))
         .route("/v1/auth/config", get(auth_config))

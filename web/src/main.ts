@@ -28,18 +28,10 @@ type Submission = {
   reject_votes: number;
 };
 
-type CatalogStats = {
-  artists: number;
-  albums: number;
-  tracks: number;
-  external_refs: number;
-};
-
 const TIER_NAMES = ["Tier 0 (New)", "Tier 1 (Standard)", "Tier 2 (Trusted)", "Tier 3 (Maintainer)"];
 
 let currentAccount: Account | null = null;
 let authConfig = { github_enabled: false, dev_auth_enabled: false };
-let stats: CatalogStats | null = null;
 let activeTab: "search" | "submit" | "moderation" | "account" = "search";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
@@ -68,24 +60,6 @@ async function loadAuth() {
     .catch(() => null);
 }
 
-async function loadStats() {
-  stats = await fetchJson<CatalogStats>("/v1/stats").catch(() => null);
-}
-
-function renderStatsBar() {
-  if (!stats) return "";
-  const total = stats.artists + stats.albums + stats.tracks;
-  return `
-    <section class="stats-bar">
-      <div class="stat"><strong>${total.toLocaleString()}</strong><span>Total items</span></div>
-      <div class="stat"><strong>${stats.tracks.toLocaleString()}</strong><span>Tracks</span></div>
-      <div class="stat"><strong>${stats.albums.toLocaleString()}</strong><span>Albums</span></div>
-      <div class="stat"><strong>${stats.artists.toLocaleString()}</strong><span>Artists</span></div>
-      <div class="stat"><strong>${stats.external_refs.toLocaleString()}</strong><span>External links</span></div>
-    </section>
-  `;
-}
-
 function renderShell() {
   app.innerHTML = `
     <main class="container">
@@ -104,7 +78,6 @@ function renderShell() {
           <a href="/docs" class="btn-outline">API Docs</a>
         </nav>
       </header>
-      ${renderStatsBar()}
       <div id="view"></div>
     </main>
   `;
@@ -408,7 +381,7 @@ async function renderAccount(view: HTMLDivElement) {
 }
 
 void (async () => {
-  await Promise.all([loadAuth(), loadStats()]);
+  await loadAuth();
   renderShell();
   await renderView();
 })();

@@ -50,6 +50,19 @@ pub enum CreateSubmissionInput {
         duration_ms: Option<i32>,
         isrc: Option<String>,
     },
+    AudioFingerprint {
+        track_id: Uuid,
+        fingerprint: Vec<i32>,
+        duration_sec: i32,
+    },
+    AudioFeatures {
+        track_id: Uuid,
+        bpm: Option<f32>,
+        musical_key: Option<String>,
+        scale: Option<String>,
+        lufs: Option<f32>,
+        dynamic_range: Option<f32>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, FromRow)]
@@ -274,6 +287,74 @@ fn normalize_proposal(input: CreateSubmissionInput) -> Result<NormalizedProposal
             Ok(NormalizedProposal {
                 kind: SubmissionKind::EntityEdit,
                 target_track_id: Some(tid),
+                target_release_id: None,
+                target_artist_id: None,
+                payload,
+                dedupe_hash,
+            })
+        }
+        CreateSubmissionInput::AudioFingerprint {
+            track_id,
+            fingerprint,
+            duration_sec,
+        } => {
+            if fingerprint.len() < 8 || duration_sec <= 0 {
+                return Err(SubmissionError::Invalid(
+                    "fingerprint (min 8 ints) and positive duration_sec are required".into(),
+                ));
+            }
+            let payload = serde_json::json!({
+                "fingerprint": fingerprint,
+                "duration_sec": duration_sec,
+            });
+            let prefix: Vec<String> = fingerprint.iter().take(16).map(|v| v.to_string()).collect();
+            let dedupe_hash = sha256_hex(&format!(
+                "audio_fingerprint:{track_id}:{duration_sec}:{}",
+                prefix.join(",")
+            ));
+            Ok(NormalizedProposal {
+                kind: SubmissionKind::AudioFingerprint,
+                target_track_id: Some(track_id),
+                target_release_id: None,
+                target_artist_id: None,
+                payload,
+                dedupe_hash,
+            })
+        }
+        CreateSubmissionInput::AudioFeatures {
+            track_id,
+            bpm,
+            musical_key,
+            scale,
+            lufs,
+            dynamic_range,
+        } => {
+            if bpm.is_none()
+                && musical_key.is_none()
+                && lufs.is_none()
+                && dynamic_range.is_none()
+            {
+                return Err(SubmissionError::Invalid(
+                    "At least one audio feature (bpm, musical_key, lufs, dynamic_range) is required".into(),
+                ));
+            }
+            let clean_key = musical_key.map(|k| normalize_text(&k)).filter(|k| !k.is_empty());
+            let clean_scale = scale.map(|s| normalize_text(&s).to_lowercase()).filter(|s| !s.is_empty());
+            let rounded_bpm = bpm.map(|v| (v * 2.0).round() / 2.0);
+            let rounded_lufs = lufs.map(|v| (v * 2.0).round() / 2.0);
+            let payload = serde_json::json!({
+                "bpm": bpm,
+                "musical_key": clean_key,
+                "scale": clean_scale,
+                "lufs": lufs,
+                "dynamic_range": dynamic_range,
+            });
+            let dedupe_hash = sha256_hex(&format!(
+                "audio_features:{track_id}:{rounded_bpm:?}:{clean_key:?}:{clean_scale:?}:{rounded_lufs:?}"
+            ));
+            Ok(NormalizedProposal {
+                kind: SubmissionKind::AudioFeatures,
+                target_track_id: Some(track_id),
                 target_release_id: None,
                 target_artist_id: None,
                 payload,
@@ -542,7 +623,73 @@ async fn apply_accepted_submission(
                 .await?;
             }
         }
-        SubmissionKind::AudioFingerprint | SubmissionKind::AudioFeatures => {}
+        SubmissionKind::AudioFingerprint => {
+            if let Some(tid) = sub.target_track_id {
+                let fp: Vec<i32> = sub.payload["fingerprint"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_i64().map(|n| n as i32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let duration_sec = sub.payload["duration_sec"].as_i64().unwrap_or(0) as i32;
+                if !fp.is_empty() && duration_sec > 0 {
+                    sqlx::query(
+                        "INSERT INTO audio_fingerprints (id, track_id, fingerprint, duration_sec, origin, status)
+                         VALUES ($1, $2, $3, $4, 'community', 'verified')",
+                    )
+                    .bind(Uuid::now_v7())
+                    .bind(tid)
+                    .bind(&fp)
+                    .bind(duration_sec)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            }
+        }
+        SubmissionKind::AudioFeatures => {
+            if let Some(tid) = sub.target_track_id {
+                let bpm = sub.payload["bpm"].as_f64().map(|v| v as f32);
+                let musical_key = sub.payload["musical_key"].as_str();
+                let scale = sub.payload["scale"].as_str();
+                let lufs = sub.payload["lufs"].as_f64().map(|v| v as f32);
+                let dynamic_range = sub.payload["dynamic_range"].as_f64().map(|v| v as f32);
+
+                sqlx::query(
+                    "INSERT INTO audio_features (track_id, bpm, musical_key, scale, lufs, dynamic_range, sample_count)
+                     VALUES ($1, $2, $3, $4, $5, $6, 1)
+                     ON CONFLICT (track_id) DO UPDATE SET
+                       bpm = CASE
+                           WHEN EXCLUDED.bpm IS NULL THEN audio_features.bpm
+                           WHEN audio_features.bpm IS NULL THEN EXCLUDED.bpm
+                           ELSE (audio_features.bpm * audio_features.sample_count + EXCLUDED.bpm) / (audio_features.sample_count + 1)
+                       END,
+                       musical_key = COALESCE(EXCLUDED.musical_key, audio_features.musical_key),
+                       scale = COALESCE(EXCLUDED.scale, audio_features.scale),
+                       lufs = CASE
+                           WHEN EXCLUDED.lufs IS NULL THEN audio_features.lufs
+                           WHEN audio_features.lufs IS NULL THEN EXCLUDED.lufs
+                           ELSE (audio_features.lufs * audio_features.sample_count + EXCLUDED.lufs) / (audio_features.sample_count + 1)
+                       END,
+                       dynamic_range = CASE
+                           WHEN EXCLUDED.dynamic_range IS NULL THEN audio_features.dynamic_range
+                           WHEN audio_features.dynamic_range IS NULL THEN EXCLUDED.dynamic_range
+                           ELSE (audio_features.dynamic_range * audio_features.sample_count + EXCLUDED.dynamic_range) / (audio_features.sample_count + 1)
+                       END,
+                       sample_count = audio_features.sample_count + 1,
+                       updated_at = NOW()",
+                )
+                .bind(tid)
+                .bind(bpm)
+                .bind(musical_key)
+                .bind(scale)
+                .bind(lufs)
+                .bind(dynamic_range)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
     }
     Ok(search_docs)
 }

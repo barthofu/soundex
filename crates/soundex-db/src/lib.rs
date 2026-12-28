@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod catalog;
+pub mod fingerprints;
 pub mod ingest;
 pub mod submissions;
 

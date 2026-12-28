@@ -323,6 +323,56 @@ pub async fn update_popularity_scores(
     Ok(res.rows_affected())
 }
 
+#[derive(Debug, Clone)]
+pub struct IngestFingerprint {
+    pub id: Uuid,
+    pub track_id: Uuid,
+    pub fingerprint: Vec<i32>,
+    pub duration_sec: i32,
+}
+
+pub async fn upsert_acoustid_fingerprints(
+    pool: &PgPool,
+    batch: &[IngestFingerprint],
+) -> Result<u64, sqlx::Error> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<Uuid> = batch.iter().map(|f| f.id).collect();
+    let track_ids: Vec<Uuid> = batch.iter().map(|f| f.track_id).collect();
+    let durations: Vec<i32> = batch.iter().map(|f| f.duration_sec).collect();
+    let fps_json: Vec<serde_json::Value> = batch
+        .iter()
+        .map(|f| {
+            serde_json::Value::Array(
+                f.fingerprint
+                    .iter()
+                    .map(|v| serde_json::Value::Number((*v).into()))
+                    .collect(),
+            )
+        })
+        .collect();
+
+    let res = sqlx::query(
+        "INSERT INTO audio_fingerprints (id, track_id, fingerprint, duration_sec, origin, status)
+         SELECT u.id, u.track_id,
+                ARRAY(SELECT jsonb_array_elements_text(u.fp)::integer),
+                u.duration_sec, 'acoustid', 'verified'
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::jsonb[], $4::integer[])
+              AS u(id, track_id, fp, duration_sec)
+         WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.id = u.track_id)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(&ids)
+    .bind(&track_ids)
+    .bind(&fps_json)
+    .bind(&durations)
+    .execute(pool)
+    .await?;
+
+    Ok(res.rows_affected())
+}
+
 pub async fn get_ingest_version(pool: &PgPool, source: &str) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar::<_, String>("SELECT version FROM ingest_state WHERE source = $1")
         .bind(source)

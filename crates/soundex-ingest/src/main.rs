@@ -8,10 +8,11 @@ use futures_util::TryStreamExt;
 use serde::Deserialize;
 use soundex_core::normalize::{normalize_text, parse_platform_ref};
 use soundex_db::ingest::{
-    IngestArtist, IngestExternalRef, IngestRelease, IngestReleaseTrack, IngestTrack,
-    IngestTrackArtist, fetch_index_documents_page, get_ingest_version, set_ingest_version,
-    update_popularity_scores, upsert_mb_artists, upsert_mb_external_refs, upsert_mb_releases,
-    upsert_mb_tracks, upsert_release_tracks, upsert_track_artists,
+    IngestArtist, IngestExternalRef, IngestFingerprint, IngestRelease, IngestReleaseTrack,
+    IngestTrack, IngestTrackArtist, fetch_index_documents_page, get_ingest_version,
+    set_ingest_version, update_popularity_scores, upsert_acoustid_fingerprints, upsert_mb_artists,
+    upsert_mb_external_refs, upsert_mb_releases, upsert_mb_tracks, upsert_release_tracks,
+    upsert_track_artists,
 };
 use soundex_search::{SearchEngine, SearchHit};
 use tar::Archive;
@@ -72,10 +73,12 @@ enum Command {
         #[arg(long, value_enum, default_value = "tracks")]
         target: PopularityTarget,
     },
-    /// Ingest an AcoustID Chromaprint dump (Milestone 3)
+    /// Ingest an AcoustID Chromaprint JSONL dump
     Acoustid {
         #[arg(long)]
         dump_path: PathBuf,
+        #[arg(long, env = "SOUNDEX_INGEST_LIMIT")]
+        limit: Option<usize>,
     },
     /// Ingest a Discogs XML dump (Milestone 4)
     Discogs {
@@ -630,6 +633,60 @@ async fn stream_remote_tar_xz_lines(
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+struct AcoustIdRow {
+    #[serde(alias = "recording_mbid", alias = "track_id")]
+    track_id: Uuid,
+    #[serde(alias = "duration", alias = "duration_sec")]
+    duration_sec: i32,
+    fingerprint: Vec<i32>,
+}
+
+async fn ingest_acoustid(
+    pool: &soundex_db::PgPool,
+    path: &Path,
+    limit: Option<usize>,
+) -> anyhow::Result<u64> {
+    let file = File::open(path).await?;
+    let mut lines = BufReader::new(file).lines();
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    let mut inserted = 0u64;
+    let mut read_count = 0usize;
+
+    while let Some(line) = lines.next_line().await? {
+        if let Some(max) = limit
+            && read_count >= max
+        {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        read_count += 1;
+        let Ok(row) = serde_json::from_str::<AcoustIdRow>(trimmed) else {
+            continue;
+        };
+        if row.fingerprint.len() < 8 || row.duration_sec <= 0 {
+            continue;
+        }
+        batch.push(IngestFingerprint {
+            id: Uuid::now_v7(),
+            track_id: row.track_id,
+            fingerprint: row.fingerprint,
+            duration_sec: row.duration_sec,
+        });
+        if batch.len() >= BATCH_SIZE {
+            inserted += upsert_acoustid_fingerprints(pool, &batch).await?;
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        inserted += upsert_acoustid_fingerprints(pool, &batch).await?;
+    }
+    Ok(inserted)
+}
+
 async fn ingest_listenbrainz(
     pool: &soundex_db::PgPool,
     path: &Path,
@@ -890,8 +947,9 @@ async fn main() -> anyhow::Result<()> {
             let updated = ingest_listenbrainz(&pool, &dump_path, target).await?;
             info!(updated, "Updated ListenBrainz popularity scores");
         }
-        Command::Acoustid { dump_path } => {
-            info!(?dump_path, "AcoustID ingestion will be implemented in Milestone 3");
+        Command::Acoustid { dump_path, limit } => {
+            let inserted = ingest_acoustid(&pool, &dump_path, limit).await?;
+            info!(inserted, ?dump_path, "Ingested AcoustID Chromaprint fingerprints");
         }
         Command::Discogs { dump_path } => {
             info!(?dump_path, "Discogs ingestion will be implemented in Milestone 4");
