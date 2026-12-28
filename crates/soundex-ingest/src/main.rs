@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader as StdBufReader};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::TryStreamExt;
 use serde::Deserialize;
@@ -813,7 +814,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let database_url = std::env::var("DATABASE_URL")?;
+    let database_url = std::env::var("DATABASE_URL")
+        .context("DATABASE_URL is not set (copy .env.example to .env or export DATABASE_URL)")?;
     let pool = soundex_db::connect(&database_url).await?;
     soundex_db::migrate(&pool).await?;
 
