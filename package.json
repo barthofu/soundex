@@ -1,0 +1,19 @@
+{
+  "name": "soundex",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "pnpm web:build && pnpm cargo:build",
+    "web:dev": "pnpm --filter @soundex/web dev",
+    "web:build": "pnpm --filter @soundex/web build",
+    "web:check": "pnpm --filter @soundex/web check",
+    "api:dev": "cargo run -p soundex-api",
+    "api:build": "cargo build -p soundex-api",
+    "ingest:build": "cargo build -p soundex-ingest",
+    "cargo:build": "cargo build --workspace",
+    "cargo:test": "cargo test --workspace",
+    "cargo:clippy": "cargo clippy --workspace --all-targets",
+    "cargo:fmt": "cargo fmt"
+  },
+  "packageManager": "pnpm@10.8.0"
+}

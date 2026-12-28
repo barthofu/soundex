@@ -333,7 +333,10 @@ async fn search_catalog(
     Query(params): Query<SearchParams>,
 ) -> Result<Json<SearchResponse>, (StatusCode, Json<ErrorResponse>)> {
     if params.q.trim().is_empty() {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Query parameter 'q' cannot be empty"));
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Query parameter 'q' cannot be empty",
+        ));
     }
     let limit = params.limit.unwrap_or(20).clamp(1, 50);
     let hits = state
@@ -499,7 +502,10 @@ async fn claim_anon(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if !claimed {
-        return Err(api_err(StatusCode::NOT_FOUND, "Claim code not found or already claimed"));
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "Claim code not found or already claimed",
+        ));
     }
     Ok(Json(ClaimResponse { claimed: true }))
 }
@@ -516,12 +522,15 @@ async fn auth_config(State(state): State<AppState>) -> Json<AuthConfigResponse> 
     })
 }
 
-async fn github_login(State(state): State<AppState>) -> Result<Redirect, (StatusCode, Json<ErrorResponse>)> {
+async fn github_login(
+    State(state): State<AppState>,
+) -> Result<Redirect, (StatusCode, Json<ErrorResponse>)> {
     let client_id = state
         .github_client_id
         .as_deref()
         .ok_or_else(|| api_err(StatusCode::NOT_IMPLEMENTED, "GitHub OAuth not configured"))?;
-    let url = format!("https://github.com/login/oauth/authorize?client_id={client_id}&scope=read:user");
+    let url =
+        format!("https://github.com/login/oauth/authorize?client_id={client_id}&scope=read:user");
     Ok(Redirect::temporary(&url))
 }
 
@@ -832,7 +841,7 @@ async fn main() -> anyhow::Result<()> {
     let index_dir =
         std::env::var("SOUNDEX_INDEX_DIR").unwrap_or_else(|_| "./data/tantivy".to_string());
     let web_dist = PathBuf::from(
-        std::env::var("SOUNDEX_WEB_DIST").unwrap_or_else(|_| "./web/dist".to_string()),
+        std::env::var("SOUNDEX_WEB_DIST").unwrap_or_else(|_| "./apps/web/dist".to_string()),
     );
 
     let db = match std::env::var("DATABASE_URL") {
@@ -853,8 +862,12 @@ async fn main() -> anyhow::Result<()> {
         db,
         search,
         consensus: ConsensusConfig::default(),
-        github_client_id: std::env::var("GITHUB_CLIENT_ID").ok().filter(|s| !s.is_empty()),
-        github_client_secret: std::env::var("GITHUB_CLIENT_SECRET").ok().filter(|s| !s.is_empty()),
+        github_client_id: std::env::var("GITHUB_CLIENT_ID")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        github_client_secret: std::env::var("GITHUB_CLIENT_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty()),
         dev_auth_enabled: std::env::var("SOUNDEX_DEV_AUTH").as_deref() == Ok("1"),
         http: reqwest::Client::new(),
     };
@@ -878,7 +891,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/auth/logout", post(auth_logout))
         .route("/v1/tokens", get(list_tokens).post(create_token))
         .route("/v1/tokens/{id}", delete(revoke_token))
-        .route("/v1/submissions", get(get_submissions).post(create_submission))
+        .route(
+            "/v1/submissions",
+            get(get_submissions).post(create_submission),
+        )
         .route("/v1/submissions/{id}/vote", post(vote_submission))
         .route("/internal/reload-index", post(reload_index))
         .merge(Scalar::with_url("/docs", ApiDoc::openapi()))

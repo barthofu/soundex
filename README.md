@@ -4,13 +4,14 @@ Open music metadata graph, external streaming references, and audio fingerprints
 
 ## Architecture
 
-- **Rust workspace** (`crates/`)
-  - `soundex-core`: domain models, consensus & trust-tier evaluation, URL/text normalization
-  - `soundex-db`: PostgreSQL 17 schema (`intarray` + `pg_trgm`) & SQLx migrations
-  - `soundex-search`: embedded Tantivy full-text search index with ListenBrainz popularity ranking
-  - `soundex-ingest`: CLI for batch dump ingestion and search index rebuilds
-  - `soundex-api`: Axum HTTP API (`/v1/*`), OpenAPI Scalar UI (`/docs`), and static Web UI serving
-- **Web UI** (`web/`): lightweight Vite + TypeScript SPA for search, OAuth/API tokens, anonymous client claiming, and moderation.
+- **Apps** (`apps/`)
+  - `api` (`soundex-api`): Axum HTTP API (`/v1/*`), OpenAPI Scalar UI (`/docs`), and static Web UI serving
+  - `ingest` (`soundex-ingest`): CLI for batch dump ingestion and search index rebuilds
+  - `web` (`@soundex/web`): lightweight Vite + TypeScript SPA for search, OAuth/API tokens, anonymous client claiming, and moderation
+- **Packages** (`packages/`)
+  - `core` (`soundex-core`): domain models, consensus & trust-tier evaluation, URL/text normalization
+  - `db` (`soundex-db`): PostgreSQL 17 schema (`intarray` + `pg_trgm`) & SQLx migrations
+  - `search` (`soundex-search`): embedded Tantivy full-text search index with ListenBrainz popularity ranking
 
 ## Quickstart
 

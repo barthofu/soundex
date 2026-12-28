@@ -109,7 +109,9 @@ fn parse_kind(s: &str) -> Result<SubmissionKind, SubmissionError> {
         "track_create" => Ok(SubmissionKind::TrackCreate),
         "dead_link_report" => Ok(SubmissionKind::DeadLinkReport),
         "entity_edit" => Ok(SubmissionKind::EntityEdit),
-        other => Err(SubmissionError::Invalid(format!("Unknown submission kind: {other}"))),
+        other => Err(SubmissionError::Invalid(format!(
+            "Unknown submission kind: {other}"
+        ))),
     }
 }
 
@@ -157,14 +159,16 @@ fn normalize_proposal(input: CreateSubmissionInput) -> Result<NormalizedProposal
             artist_id,
             url,
         } => {
-            let targets = track_id.is_some() as u8 + release_id.is_some() as u8 + artist_id.is_some() as u8;
+            let targets =
+                track_id.is_some() as u8 + release_id.is_some() as u8 + artist_id.is_some() as u8;
             if targets != 1 {
                 return Err(SubmissionError::Invalid(
                     "Exactly one of track_id, release_id, or artist_id must be provided".into(),
                 ));
             }
-            let (platform, external_id) = parse_platform_ref(&url)
-                .ok_or_else(|| SubmissionError::Invalid("Unsupported or invalid streaming URL".into()))?;
+            let (platform, external_id) = parse_platform_ref(&url).ok_or_else(|| {
+                SubmissionError::Invalid("Unsupported or invalid streaming URL".into())
+            })?;
             let ref_kind = match platform.as_str() {
                 "youtube" | "soundcloud" => "audio_stream",
                 _ => "canonical_id",
@@ -180,7 +184,9 @@ fn normalize_proposal(input: CreateSubmissionInput) -> Result<NormalizedProposal
                 .or(artist_id)
                 .map(|id| id.to_string())
                 .unwrap_or_default();
-            let dedupe_hash = sha256_hex(&format!("external_ref:{target_key}:{platform}:{external_id}"));
+            let dedupe_hash = sha256_hex(&format!(
+                "external_ref:{target_key}:{platform}:{external_id}"
+            ));
             Ok(NormalizedProposal {
                 kind: SubmissionKind::ExternalRef,
                 target_track_id: track_id,
@@ -201,11 +207,16 @@ fn normalize_proposal(input: CreateSubmissionInput) -> Result<NormalizedProposal
             let clean_title = normalize_text(&title);
             let clean_artist = normalize_text(&artist_name);
             if clean_title.is_empty() || clean_artist.is_empty() {
-                return Err(SubmissionError::Invalid("title and artist_name are required".into()));
+                return Err(SubmissionError::Invalid(
+                    "title and artist_name are required".into(),
+                ));
             }
-            let (platform, external_id) = parse_platform_ref(&url)
-                .ok_or_else(|| SubmissionError::Invalid("Unsupported or invalid source URL".into()))?;
-            let clean_isrc = isrc.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty());
+            let (platform, external_id) = parse_platform_ref(&url).ok_or_else(|| {
+                SubmissionError::Invalid("Unsupported or invalid source URL".into())
+            })?;
+            let clean_isrc = isrc
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty());
             let clean_tags: Vec<String> = tags
                 .into_iter()
                 .map(|t| normalize_text(&t))
@@ -238,17 +249,22 @@ fn normalize_proposal(input: CreateSubmissionInput) -> Result<NormalizedProposal
             url,
         } => {
             let (p, ext) = if let Some(u) = url.as_deref() {
-                parse_platform_ref(u)
-                    .ok_or_else(|| SubmissionError::Invalid("Invalid URL for dead link report".into()))?
+                parse_platform_ref(u).ok_or_else(|| {
+                    SubmissionError::Invalid("Invalid URL for dead link report".into())
+                })?
             } else {
                 let p = platform
                     .map(|s| s.trim().to_lowercase())
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| SubmissionError::Invalid("platform or url is required".into()))?;
+                    .ok_or_else(|| {
+                        SubmissionError::Invalid("platform or url is required".into())
+                    })?;
                 let ext = external_id
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| SubmissionError::Invalid("external_id or url is required".into()))?;
+                    .ok_or_else(|| {
+                        SubmissionError::Invalid("external_id or url is required".into())
+                    })?;
                 (p, ext)
             };
             let payload = serde_json::json!({
@@ -271,12 +287,17 @@ fn normalize_proposal(input: CreateSubmissionInput) -> Result<NormalizedProposal
             duration_ms,
             isrc,
         } => {
-            let tid = track_id
-                .ok_or_else(|| SubmissionError::Invalid("track_id is required for entity_edit".into()))?;
+            let tid = track_id.ok_or_else(|| {
+                SubmissionError::Invalid("track_id is required for entity_edit".into())
+            })?;
             let clean_title = title.map(|t| normalize_text(&t)).filter(|t| !t.is_empty());
-            let clean_isrc = isrc.map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty());
+            let clean_isrc = isrc
+                .map(|s| s.trim().to_uppercase())
+                .filter(|s| !s.is_empty());
             if clean_title.is_none() && duration_ms.is_none() && clean_isrc.is_none() {
-                return Err(SubmissionError::Invalid("At least one edited field is required".into()));
+                return Err(SubmissionError::Invalid(
+                    "At least one edited field is required".into(),
+                ));
             }
             let payload = serde_json::json!({
                 "title": clean_title,
@@ -329,17 +350,17 @@ fn normalize_proposal(input: CreateSubmissionInput) -> Result<NormalizedProposal
             lufs,
             dynamic_range,
         } => {
-            if bpm.is_none()
-                && musical_key.is_none()
-                && lufs.is_none()
-                && dynamic_range.is_none()
-            {
+            if bpm.is_none() && musical_key.is_none() && lufs.is_none() && dynamic_range.is_none() {
                 return Err(SubmissionError::Invalid(
                     "At least one audio feature (bpm, musical_key, lufs, dynamic_range) is required".into(),
                 ));
             }
-            let clean_key = musical_key.map(|k| normalize_text(&k)).filter(|k| !k.is_empty());
-            let clean_scale = scale.map(|s| normalize_text(&s).to_lowercase()).filter(|s| !s.is_empty());
+            let clean_key = musical_key
+                .map(|k| normalize_text(&k))
+                .filter(|k| !k.is_empty());
+            let clean_scale = scale
+                .map(|s| normalize_text(&s).to_lowercase())
+                .filter(|s| !s.is_empty());
             let rounded_bpm = bpm.map(|v| (v * 2.0).round() / 2.0);
             let rounded_lufs = lufs.map(|v| (v * 2.0).round() / 2.0);
             let payload = serde_json::json!({
@@ -481,7 +502,10 @@ async fn apply_accepted_submission(
             .await?;
         }
         SubmissionKind::TrackCreate => {
-            let title = sub.payload["title"].as_str().unwrap_or_default().to_string();
+            let title = sub.payload["title"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             let artist_name = sub.payload["artist_name"]
                 .as_str()
                 .unwrap_or_default()
@@ -699,7 +723,11 @@ async fn update_contributor_stats(
     submission_id: Uuid,
     accepted: bool,
 ) -> Result<(), sqlx::Error> {
-    let col = if accepted { "accepted_count" } else { "rejected_count" };
+    let col = if accepted {
+        "accepted_count"
+    } else {
+        "rejected_count"
+    };
     let sql = format!(
         "UPDATE accounts SET {col} = {col} + 1, updated_at = NOW()
          WHERE id IN (
@@ -829,7 +857,9 @@ pub async fn vote_on_submission(
     .ok_or(SubmissionError::NotFound)?;
 
     if sub.status == "accepted" || sub.status == "rejected" {
-        return Err(SubmissionError::Invalid("Submission is already finalized".into()));
+        return Err(SubmissionError::Invalid(
+            "Submission is already finalized".into(),
+        ));
     }
 
     let choice_str = match choice {

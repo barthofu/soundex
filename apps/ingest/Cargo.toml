@@ -14,9 +14,9 @@ quick-xml.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-soundex-core = { path = "../soundex-core" }
-soundex-db = { path = "../soundex-db" }
-soundex-search = { path = "../soundex-search" }
+soundex-core = { path = "../../packages/core" }
+soundex-db = { path = "../../packages/db" }
+soundex-search = { path = "../../packages/search" }
 tar.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

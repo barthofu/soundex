@@ -11,7 +11,8 @@ pub fn normalize_text(input: &str) -> String {
 /// Normalizes common streaming and catalog URLs into `(platform, external_id)` pairs.
 pub fn parse_platform_ref(raw_url: &str) -> Option<(String, String)> {
     let trimmed = raw_url.trim();
-    if let Some(rest) = trimmed.strip_prefix("https://open.spotify.com/track/")
+    if let Some(rest) = trimmed
+        .strip_prefix("https://open.spotify.com/track/")
         .or_else(|| trimmed.strip_prefix("https://open.spotify.com/album/"))
         .or_else(|| trimmed.strip_prefix("https://open.spotify.com/artist/"))
     {

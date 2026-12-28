@@ -51,11 +51,16 @@ pub struct AuthenticatedActor {
     pub username: Option<String>,
 }
 
-pub async fn register_anonymous_client(pool: &PgPool) -> Result<(Uuid, String, String), sqlx::Error> {
+pub async fn register_anonymous_client(
+    pool: &PgPool,
+) -> Result<(Uuid, String, String), sqlx::Error> {
     let id = Uuid::now_v7();
     let raw_token = format!("sdx_anon_{}", Uuid::new_v4().simple());
     let token_hash = sha256_hex(&raw_token);
-    let claim_code = format!("SDX-{}", Uuid::new_v4().simple().to_string()[..8].to_uppercase());
+    let claim_code = format!(
+        "SDX-{}",
+        Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+    );
 
     sqlx::query(
         "INSERT INTO api_clients (id, account_id, token_hash, label, is_anonymous, claim_code)

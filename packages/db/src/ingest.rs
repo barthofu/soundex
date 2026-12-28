@@ -71,7 +71,10 @@ pub async fn upsert_mb_artists(pool: &PgPool, batch: &[IngestArtist]) -> Result<
     upsert_artists_with_origin(pool, batch, "musicbrainz").await
 }
 
-pub async fn upsert_discogs_artists(pool: &PgPool, batch: &[IngestArtist]) -> Result<(), sqlx::Error> {
+pub async fn upsert_discogs_artists(
+    pool: &PgPool,
+    batch: &[IngestArtist],
+) -> Result<(), sqlx::Error> {
     upsert_artists_with_origin(pool, batch, "discogs").await
 }
 
@@ -89,7 +92,15 @@ async fn upsert_artists_with_origin(
     let countries: Vec<Option<&str>> = batch.iter().map(|a| a.country.as_deref()).collect();
     let tags_json: Vec<serde_json::Value> = batch
         .iter()
-        .map(|a| serde_json::Value::Array(a.tags.iter().cloned().map(serde_json::Value::String).collect()))
+        .map(|a| {
+            serde_json::Value::Array(
+                a.tags
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            )
+        })
         .collect();
 
     sqlx::query(
@@ -140,8 +151,10 @@ async fn upsert_releases_with_origin(
     }
     let ids: Vec<Uuid> = batch.iter().map(|r| r.id).collect();
     let titles: Vec<&str> = batch.iter().map(|r| r.title.as_str()).collect();
-    let release_types: Vec<Option<&str>> = batch.iter().map(|r| r.release_type.as_deref()).collect();
-    let release_dates: Vec<Option<&str>> = batch.iter().map(|r| r.release_date.as_deref()).collect();
+    let release_types: Vec<Option<&str>> =
+        batch.iter().map(|r| r.release_type.as_deref()).collect();
+    let release_dates: Vec<Option<&str>> =
+        batch.iter().map(|r| r.release_date.as_deref()).collect();
     let cover_urls: Vec<Option<&str>> = batch.iter().map(|r| r.cover_url.as_deref()).collect();
 
     sqlx::query(
@@ -173,7 +186,10 @@ pub async fn upsert_mb_tracks(pool: &PgPool, batch: &[IngestTrack]) -> Result<()
     upsert_tracks_with_origin(pool, batch, "musicbrainz").await
 }
 
-pub async fn upsert_discogs_tracks(pool: &PgPool, batch: &[IngestTrack]) -> Result<(), sqlx::Error> {
+pub async fn upsert_discogs_tracks(
+    pool: &PgPool,
+    batch: &[IngestTrack],
+) -> Result<(), sqlx::Error> {
     upsert_tracks_with_origin(pool, batch, "discogs").await
 }
 
@@ -191,7 +207,15 @@ async fn upsert_tracks_with_origin(
     let isrcs: Vec<Option<&str>> = batch.iter().map(|t| t.isrc.as_deref()).collect();
     let tags_json: Vec<serde_json::Value> = batch
         .iter()
-        .map(|t| serde_json::Value::Array(t.tags.iter().cloned().map(serde_json::Value::String).collect()))
+        .map(|t| {
+            serde_json::Value::Array(
+                t.tags
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            )
+        })
         .collect();
 
     sqlx::query(
@@ -431,7 +455,10 @@ pub async fn upsert_acoustid_fingerprints(
     Ok(res.rows_affected())
 }
 
-pub async fn get_ingest_version(pool: &PgPool, source: &str) -> Result<Option<String>, sqlx::Error> {
+pub async fn get_ingest_version(
+    pool: &PgPool,
+    source: &str,
+) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar::<_, String>("SELECT version FROM ingest_state WHERE source = $1")
         .bind(source)
         .fetch_optional(pool)

@@ -19,7 +19,10 @@ use uuid::Uuid;
 const BATCH_SIZE: usize = 2000;
 
 fn discogs_uuid(kind: &str, key: &str) -> Uuid {
-    Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("discogs:{kind}:{key}").as_bytes())
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("discogs:{kind}:{key}").as_bytes(),
+    )
 }
 
 pub fn parse_discogs_duration_ms(raw: &str) -> Option<i32> {
@@ -30,7 +33,9 @@ pub fn parse_discogs_duration_ms(raw: &str) -> Option<i32> {
     let parts: Vec<&str> = trimmed.split(':').collect();
     let secs: i32 = match parts.as_slice() {
         [m, s] => m.parse::<i32>().ok()? * 60 + s.parse::<i32>().ok()?,
-        [h, m, s] => h.parse::<i32>().ok()? * 3600 + m.parse::<i32>().ok()? * 60 + s.parse::<i32>().ok()?,
+        [h, m, s] => {
+            h.parse::<i32>().ok()? * 3600 + m.parse::<i32>().ok()? * 60 + s.parse::<i32>().ok()?
+        }
         _ => return None,
     };
     (secs > 0).then_some(secs * 1000)
@@ -231,9 +236,8 @@ pub async fn ingest_discogs_artists(
 ) -> anyhow::Result<usize> {
     let (tx, mut rx) = mpsc::channel(BATCH_SIZE);
     let path_owned = path.to_path_buf();
-    let reader_handle = tokio::task::spawn_blocking(move || {
-        stream_discogs_artists_xml(&path_owned, tx, limit)
-    });
+    let reader_handle =
+        tokio::task::spawn_blocking(move || stream_discogs_artists_xml(&path_owned, tx, limit));
 
     let mut artists = Vec::with_capacity(BATCH_SIZE);
     let mut refs = Vec::with_capacity(BATCH_SIZE * 2);
@@ -300,9 +304,8 @@ pub async fn ingest_discogs_releases(
 ) -> anyhow::Result<usize> {
     let (tx, mut rx) = mpsc::channel(BATCH_SIZE);
     let path_owned = path.to_path_buf();
-    let reader_handle = tokio::task::spawn_blocking(move || {
-        stream_discogs_releases_xml(&path_owned, tx, limit)
-    });
+    let reader_handle =
+        tokio::task::spawn_blocking(move || stream_discogs_releases_xml(&path_owned, tx, limit));
 
     let mut releases = Vec::with_capacity(BATCH_SIZE);
     let mut tracks = Vec::with_capacity(BATCH_SIZE * 4);

@@ -133,12 +133,14 @@ pub fn evaluate_consensus(
             config.min_weight_track_create,
             config.min_distinct_actors_standard,
         ),
-        SubmissionKind::DeadLinkReport => {
-            (config.min_weight_dead_link, config.min_distinct_actors_strict)
-        }
-        SubmissionKind::EntityEdit => {
-            (config.min_weight_entity_edit, config.min_distinct_actors_strict)
-        }
+        SubmissionKind::DeadLinkReport => (
+            config.min_weight_dead_link,
+            config.min_distinct_actors_strict,
+        ),
+        SubmissionKind::EntityEdit => (
+            config.min_weight_entity_edit,
+            config.min_distinct_actors_strict,
+        ),
     };
 
     if all_anonymous && seen_networks.len() < config.min_distinct_networks_anonymous {

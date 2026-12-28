@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/soundex-core",
-    "crates/soundex-db",
-    "crates/soundex-search",
-    "crates/soundex-ingest",
-    "crates/soundex-api",
+    "apps/api",
+    "apps/ingest",
+    "packages/core",
+    "packages/db",
+    "packages/search",
 ]
 
 [workspace.package]

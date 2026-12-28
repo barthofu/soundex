@@ -401,7 +401,10 @@ pub async fn lookup_ids(pool: &PgPool, keys: &[String]) -> Result<Vec<LookupMatc
             let p = platform.trim().to_lowercase();
             let id = ext_id.trim().to_string();
             if !p.is_empty() && !id.is_empty() {
-                ref_to_keys.entry((p, id)).or_default().push(raw_key.clone());
+                ref_to_keys
+                    .entry((p, id))
+                    .or_default()
+                    .push(raw_key.clone());
             }
         }
     }
@@ -435,8 +438,7 @@ pub async fn lookup_ids(pool: &PgPool, keys: &[String]) -> Result<Vec<LookupMatc
     }
 
     if !ref_to_keys.is_empty() {
-        let (platforms, ext_ids): (Vec<String>, Vec<String>) =
-            ref_to_keys.keys().cloned().unzip();
+        let (platforms, ext_ids): (Vec<String>, Vec<String>) = ref_to_keys.keys().cloned().unzip();
         let rows = sqlx::query_as::<_, RefMatchRow>(
             "SELECT er.platform, er.external_id,
                     er.track_id, er.release_id, er.artist_id,
@@ -457,17 +459,16 @@ pub async fn lookup_ids(pool: &PgPool, keys: &[String]) -> Result<Vec<LookupMatc
         .await?;
 
         for row in rows {
-            let (entity_type, id, title) = if let (Some(id), Some(title)) =
-                (row.track_id, row.track_title)
-            {
-                ("track", id, title)
-            } else if let (Some(id), Some(title)) = (row.release_id, row.release_title) {
-                ("album", id, title)
-            } else if let (Some(id), Some(title)) = (row.artist_id, row.artist_name) {
-                ("artist", id, title)
-            } else {
-                continue;
-            };
+            let (entity_type, id, title) =
+                if let (Some(id), Some(title)) = (row.track_id, row.track_title) {
+                    ("track", id, title)
+                } else if let (Some(id), Some(title)) = (row.release_id, row.release_title) {
+                    ("album", id, title)
+                } else if let (Some(id), Some(title)) = (row.artist_id, row.artist_name) {
+                    ("artist", id, title)
+                } else {
+                    continue;
+                };
 
             if let Some(orig_keys) = ref_to_keys.get(&(row.platform, row.external_id)) {
                 for key in orig_keys {

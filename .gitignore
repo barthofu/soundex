@@ -10,8 +10,8 @@
 
 # Node / Web
 node_modules/
-web/dist/
-web/.vite/
+apps/web/dist/
+apps/web/.vite/
 
 # Nix / Direnv
 .direnv/

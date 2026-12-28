@@ -31,7 +31,10 @@ const BATCH_SIZE: usize = 2000;
 const DEFAULT_MB_BASE_URL: &str = "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps";
 
 #[derive(Debug, Parser)]
-#[command(name = "soundex-ingest", about = "Static dump ingestion & search index builder for Soundex")]
+#[command(
+    name = "soundex-ingest",
+    about = "Static dump ingestion & search index builder for Soundex"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -205,7 +208,11 @@ struct MbRelease {
 
 #[derive(Debug, Deserialize)]
 struct LbPopularityRow {
-    #[serde(alias = "recording_mbid", alias = "artist_mbid", alias = "release_group_mbid")]
+    #[serde(
+        alias = "recording_mbid",
+        alias = "artist_mbid",
+        alias = "release_group_mbid"
+    )]
     mbid: Option<Uuid>,
     #[serde(alias = "total_listen_count", alias = "listen_count")]
     score: Option<f64>,
@@ -338,7 +345,10 @@ async fn ingest_mb_release_groups_from_rx(
             track_id: None,
             platform: "musicbrainz".to_string(),
             external_id: parsed.id.to_string(),
-            url: Some(format!("https://musicbrainz.org/release-group/{}", parsed.id)),
+            url: Some(format!(
+                "https://musicbrainz.org/release-group/{}",
+                parsed.id
+            )),
             ref_kind: "canonical_id".to_string(),
         });
         collect_url_refs(&parsed.relations, None, Some(parsed.id), None, &mut refs);
@@ -426,7 +436,11 @@ async fn ingest_mb_recordings_from_rx(
             id: parsed.id,
             title: normalize_text(&parsed.title),
             duration_ms: parsed.length,
-            isrc: parsed.isrcs.into_iter().next().map(|s| s.trim().to_uppercase()),
+            isrc: parsed
+                .isrcs
+                .into_iter()
+                .next()
+                .map(|s| s.trim().to_uppercase()),
             tags: top_tags(parsed.tags),
         });
 
@@ -541,7 +555,11 @@ async fn ingest_mb_releases_from_rx(
                     id: rec.id,
                     title: normalize_text(&rec.title),
                     duration_ms: rec.length,
-                    isrc: rec.isrcs.into_iter().next().map(|s| s.trim().to_uppercase()),
+                    isrc: rec
+                        .isrcs
+                        .into_iter()
+                        .next()
+                        .map(|s| s.trim().to_uppercase()),
                     tags: top_tags(rec.tags),
                 });
             }
@@ -603,11 +621,14 @@ async fn stream_remote_tar_xz_lines(
     tx: mpsc::Sender<String>,
     limit: Option<usize>,
 ) -> anyhow::Result<()> {
-    info!(url, entry_suffix, ?limit, "Streaming remote MusicBrainz archive");
+    info!(
+        url,
+        entry_suffix,
+        ?limit,
+        "Streaming remote MusicBrainz archive"
+    );
     let response = client.get(url).send().await?.error_for_status()?;
-    let byte_stream = response
-        .bytes_stream()
-        .map_err(std::io::Error::other);
+    let byte_stream = response.bytes_stream().map_err(std::io::Error::other);
     let stream_reader = StreamReader::new(byte_stream);
     let sync_reader = SyncIoBridge::new(stream_reader);
 
@@ -737,7 +758,10 @@ async fn ingest_listenbrainz(
     Ok(updated)
 }
 
-async fn rebuild_tantivy_index(pool: &soundex_db::PgPool, index_dir: &Path) -> anyhow::Result<usize> {
+async fn rebuild_tantivy_index(
+    pool: &soundex_db::PgPool,
+    index_dir: &Path,
+) -> anyhow::Result<usize> {
     let engine = SearchEngine::open_or_create(index_dir)?;
     let mut writer = engine.writer(100_000_000)?;
     writer.delete_all_documents()?;
@@ -955,7 +979,11 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Acoustid { dump_path, limit } => {
             let inserted = ingest_acoustid(&pool, &dump_path, limit).await?;
-            info!(inserted, ?dump_path, "Ingested AcoustID Chromaprint fingerprints");
+            info!(
+                inserted,
+                ?dump_path,
+                "Ingested AcoustID Chromaprint fingerprints"
+            );
         }
         Command::Discogs {
             artists_xml,
