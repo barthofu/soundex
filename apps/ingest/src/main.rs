@@ -160,7 +160,13 @@ fn format_eta(secs: f64) -> String {
 
 async fn fetch_content_length(client: &reqwest::Client, url: &str) -> u64 {
     match client.head(url).send().await {
-        Ok(res) if res.status().is_success() => res.content_length().unwrap_or(0),
+        Ok(res) if res.status().is_success() => res
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| res.content_length())
+            .unwrap_or(0),
         _ => 0,
     }
 }
