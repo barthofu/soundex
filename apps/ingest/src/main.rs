@@ -11,7 +11,7 @@ use serde::Deserialize;
 use soundex_core::normalize::{normalize_text, parse_platform_ref};
 use soundex_db::ingest::{
     IngestArtist, IngestExternalRef, IngestFingerprint, IngestRelease, IngestReleaseTrack,
-    IngestTrack, IngestTrackArtist, fetch_index_documents_page, get_ingest_version,
+    IngestTrack, IngestTrackArtist, fetch_index_documents_after, get_ingest_version,
     set_ingest_version, update_popularity_scores, upsert_acoustid_fingerprints, upsert_mb_artists,
     upsert_mb_external_refs, upsert_mb_releases, upsert_mb_tracks, upsert_release_tracks,
     upsert_track_artists,
@@ -447,12 +447,14 @@ async fn ingest_mb_recordings_from_rx(
         if tracks.len() >= BATCH_SIZE {
             let t = dedup_tracks(std::mem::take(&mut tracks));
             let ta = dedup_track_artists(std::mem::take(&mut track_artists));
-            let rt = std::mem::take(&mut release_tracks);
+            let rt = dedup_release_tracks(std::mem::take(&mut release_tracks));
             let er = dedup_refs(std::mem::take(&mut refs));
             upsert_mb_tracks(pool, &t).await?;
-            upsert_track_artists(pool, &ta).await?;
-            upsert_release_tracks(pool, &rt).await?;
-            upsert_mb_external_refs(pool, &er).await?;
+            tokio::try_join!(
+                upsert_track_artists(pool, &ta),
+                upsert_release_tracks(pool, &rt),
+                upsert_mb_external_refs(pool, &er),
+            )?;
             total += t.len();
         }
     }
@@ -460,11 +462,14 @@ async fn ingest_mb_recordings_from_rx(
     if !tracks.is_empty() {
         let t = dedup_tracks(tracks);
         let ta = dedup_track_artists(track_artists);
+        let rt = dedup_release_tracks(release_tracks);
         let er = dedup_refs(refs);
         upsert_mb_tracks(pool, &t).await?;
-        upsert_track_artists(pool, &ta).await?;
-        upsert_release_tracks(pool, &release_tracks).await?;
-        upsert_mb_external_refs(pool, &er).await?;
+        tokio::try_join!(
+            upsert_track_artists(pool, &ta),
+            upsert_release_tracks(pool, &rt),
+            upsert_mb_external_refs(pool, &er),
+        )?;
         total += t.len();
     }
 
@@ -481,6 +486,14 @@ fn dedup_track_artists(batch: Vec<IngestTrackArtist>) -> Vec<IngestTrackArtist> 
     batch
         .into_iter()
         .filter(|ta| seen.insert((ta.track_id, ta.artist_id, ta.role.clone())))
+        .collect()
+}
+
+fn dedup_release_tracks(batch: Vec<IngestReleaseTrack>) -> Vec<IngestReleaseTrack> {
+    let mut seen = HashSet::with_capacity(batch.len());
+    batch
+        .into_iter()
+        .filter(|rt| seen.insert((rt.release_id, rt.track_id, rt.disc_number, rt.track_number)))
         .collect()
 }
 
@@ -568,12 +581,14 @@ async fn ingest_mb_releases_from_rx(
         if tracks.len() >= BATCH_SIZE {
             let t = dedup_tracks(std::mem::take(&mut tracks));
             let ta = dedup_track_artists(std::mem::take(&mut track_artists));
-            let rt = std::mem::take(&mut release_tracks);
+            let rt = dedup_release_tracks(std::mem::take(&mut release_tracks));
             let er = dedup_refs(std::mem::take(&mut refs));
             upsert_mb_tracks(pool, &t).await?;
-            upsert_track_artists(pool, &ta).await?;
-            upsert_release_tracks(pool, &rt).await?;
-            upsert_mb_external_refs(pool, &er).await?;
+            tokio::try_join!(
+                upsert_track_artists(pool, &ta),
+                upsert_release_tracks(pool, &rt),
+                upsert_mb_external_refs(pool, &er),
+            )?;
             total_tracks += t.len();
         }
     }
@@ -581,11 +596,14 @@ async fn ingest_mb_releases_from_rx(
     if !tracks.is_empty() || !refs.is_empty() {
         let t = dedup_tracks(tracks);
         let ta = dedup_track_artists(track_artists);
+        let rt = dedup_release_tracks(release_tracks);
         let er = dedup_refs(refs);
         upsert_mb_tracks(pool, &t).await?;
-        upsert_track_artists(pool, &ta).await?;
-        upsert_release_tracks(pool, &release_tracks).await?;
-        upsert_mb_external_refs(pool, &er).await?;
+        tokio::try_join!(
+            upsert_track_artists(pool, &ta),
+            upsert_release_tracks(pool, &rt),
+            upsert_mb_external_refs(pool, &er),
+        )?;
         total_tracks += t.len();
     }
 
@@ -766,32 +784,34 @@ async fn rebuild_tantivy_index(
     let mut writer = engine.writer(100_000_000)?;
     writer.delete_all_documents()?;
 
-    let mut offset = 0i64;
     let page_size = 5000i64;
     let mut total = 0usize;
 
-    loop {
-        let rows = fetch_index_documents_page(pool, page_size, offset).await?;
-        if rows.is_empty() {
-            break;
+    for entity_type in ["artist", "album", "track"] {
+        let mut after_id = None;
+        loop {
+            let rows = fetch_index_documents_after(pool, entity_type, after_id, page_size).await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                engine.index_hit(
+                    &writer,
+                    &SearchHit {
+                        id: row.id.to_string(),
+                        entity_type: row.entity_type.clone(),
+                        title: row.title.clone(),
+                        artist: row.artist.clone(),
+                        album: row.album.clone(),
+                        isrc: row.isrc.clone(),
+                        popularity: row.popularity,
+                        score: 0.0,
+                    },
+                )?;
+            }
+            total += rows.len();
+            after_id = rows.last().map(|r| r.id);
         }
-        for row in &rows {
-            engine.index_hit(
-                &writer,
-                &SearchHit {
-                    id: row.id.to_string(),
-                    entity_type: row.entity_type.clone(),
-                    title: row.title.clone(),
-                    artist: row.artist.clone(),
-                    album: row.album.clone(),
-                    isrc: row.isrc.clone(),
-                    popularity: row.popularity,
-                    score: 0.0,
-                },
-            )?;
-        }
-        total += rows.len();
-        offset += rows.len() as i64;
     }
 
     writer.commit()?;

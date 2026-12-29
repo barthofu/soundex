@@ -116,7 +116,13 @@ async fn upsert_artists_with_origin(
            country = EXCLUDED.country,
            tags = EXCLUDED.tags,
            updated_at = NOW()
-         WHERE artists.origin = $6",
+         WHERE artists.origin = $6
+           AND (
+             artists.name IS DISTINCT FROM EXCLUDED.name
+             OR artists.sort_name IS DISTINCT FROM EXCLUDED.sort_name
+             OR artists.country IS DISTINCT FROM EXCLUDED.country
+             OR artists.tags IS DISTINCT FROM EXCLUDED.tags
+           )",
     )
     .bind(&ids)
     .bind(&names)
@@ -168,7 +174,16 @@ async fn upsert_releases_with_origin(
            release_date = EXCLUDED.release_date,
            cover_url = COALESCE(EXCLUDED.cover_url, releases.cover_url),
            updated_at = NOW()
-         WHERE releases.origin = $6",
+         WHERE releases.origin = $6
+           AND (
+             releases.title IS DISTINCT FROM EXCLUDED.title
+             OR releases.release_type IS DISTINCT FROM EXCLUDED.release_type
+             OR releases.release_date IS DISTINCT FROM EXCLUDED.release_date
+             OR (
+               EXCLUDED.cover_url IS NOT NULL
+               AND releases.cover_url IS DISTINCT FROM EXCLUDED.cover_url
+             )
+           )",
     )
     .bind(&ids)
     .bind(&titles)
@@ -231,7 +246,19 @@ async fn upsert_tracks_with_origin(
            isrc = COALESCE(EXCLUDED.isrc, tracks.isrc),
            tags = EXCLUDED.tags,
            updated_at = NOW()
-         WHERE tracks.origin = $6",
+         WHERE tracks.origin = $6
+           AND (
+             tracks.title IS DISTINCT FROM EXCLUDED.title
+             OR (
+               EXCLUDED.duration_ms IS NOT NULL
+               AND tracks.duration_ms IS DISTINCT FROM EXCLUDED.duration_ms
+             )
+             OR (
+               EXCLUDED.isrc IS NOT NULL
+               AND tracks.isrc IS DISTINCT FROM EXCLUDED.isrc
+             )
+             OR tracks.tags IS DISTINCT FROM EXCLUDED.tags
+           )",
     )
     .bind(&ids)
     .bind(&titles)
@@ -265,7 +292,8 @@ pub async fn upsert_track_artists(
          WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.id = u.track_id)
            AND EXISTS (SELECT 1 FROM artists a WHERE a.id = u.artist_id)
          ON CONFLICT (track_id, artist_id, role) DO UPDATE SET
-           position = EXCLUDED.position",
+           position = EXCLUDED.position
+         WHERE track_artists.position IS DISTINCT FROM EXCLUDED.position",
     )
     .bind(&track_ids)
     .bind(&artist_ids)
@@ -528,4 +556,64 @@ pub async fn fetch_index_documents_page(
     .bind(offset)
     .fetch_all(pool)
     .await
+}
+
+pub async fn fetch_index_documents_after(
+    pool: &PgPool,
+    entity_type: &str,
+    after_id: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<IndexDocumentRow>, sqlx::Error> {
+    let sql = match entity_type {
+        "artist" => {
+            "SELECT a.id, 'artist' AS entity_type, a.name AS title,
+                    NULL::text AS artist, NULL::text AS album, NULL::text AS isrc,
+                    a.popularity_score AS popularity
+             FROM artists a
+             WHERE a.status = 'verified'
+               AND ($1::uuid IS NULL OR a.id > $1)
+             ORDER BY a.id
+             LIMIT $2"
+        }
+        "album" => {
+            "SELECT r.id, 'album' AS entity_type, r.title,
+                    (SELECT ar.name FROM release_tracks rt
+                     JOIN track_artists ta ON ta.track_id = rt.track_id
+                     JOIN artists ar ON ar.id = ta.artist_id
+                     WHERE rt.release_id = r.id
+                     ORDER BY ta.position ASC LIMIT 1) AS artist,
+                    NULL::text AS album, NULL::text AS isrc,
+                    r.popularity_score AS popularity
+             FROM releases r
+             WHERE r.status = 'verified'
+               AND ($1::uuid IS NULL OR r.id > $1)
+             ORDER BY r.id
+             LIMIT $2"
+        }
+        "track" => {
+            "SELECT t.id, 'track' AS entity_type, t.title,
+                    (SELECT string_agg(ar.name, ', ' ORDER BY ta.position ASC)
+                     FROM track_artists ta
+                     JOIN artists ar ON ar.id = ta.artist_id
+                     WHERE ta.track_id = t.id) AS artist,
+                    (SELECT rl.title FROM release_tracks rt
+                     JOIN releases rl ON rl.id = rt.release_id
+                     WHERE rt.track_id = t.id
+                     ORDER BY rl.popularity_score DESC LIMIT 1) AS album,
+                    t.isrc,
+                    t.popularity_score AS popularity
+             FROM tracks t
+             WHERE t.status = 'verified'
+               AND ($1::uuid IS NULL OR t.id > $1)
+             ORDER BY t.id
+             LIMIT $2"
+        }
+        _ => return Ok(Vec::new()),
+    };
+
+    sqlx::query_as::<_, IndexDocumentRow>(sql)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
 }

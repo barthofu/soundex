@@ -376,11 +376,15 @@ pub async fn ingest_discogs_releases(
 
         if releases.len() >= BATCH_SIZE {
             let er = dedup_refs(std::mem::take(&mut refs));
-            upsert_discogs_releases(pool, &releases).await?;
-            upsert_discogs_tracks(pool, &tracks).await?;
-            upsert_track_artists(pool, &track_artists).await?;
-            upsert_release_tracks(pool, &release_tracks).await?;
-            upsert_discogs_external_refs(pool, &er).await?;
+            tokio::try_join!(
+                upsert_discogs_releases(pool, &releases),
+                upsert_discogs_tracks(pool, &tracks),
+            )?;
+            tokio::try_join!(
+                upsert_track_artists(pool, &track_artists),
+                upsert_release_tracks(pool, &release_tracks),
+                upsert_discogs_external_refs(pool, &er),
+            )?;
             total_releases += releases.len();
             releases.clear();
             tracks.clear();
@@ -391,11 +395,15 @@ pub async fn ingest_discogs_releases(
 
     if !releases.is_empty() {
         let er = dedup_refs(refs);
-        upsert_discogs_releases(pool, &releases).await?;
-        upsert_discogs_tracks(pool, &tracks).await?;
-        upsert_track_artists(pool, &track_artists).await?;
-        upsert_release_tracks(pool, &release_tracks).await?;
-        upsert_discogs_external_refs(pool, &er).await?;
+        tokio::try_join!(
+            upsert_discogs_releases(pool, &releases),
+            upsert_discogs_tracks(pool, &tracks),
+        )?;
+        tokio::try_join!(
+            upsert_track_artists(pool, &track_artists),
+            upsert_release_tracks(pool, &release_tracks),
+            upsert_discogs_external_refs(pool, &er),
+        )?;
         total_releases += releases.len();
     }
 
