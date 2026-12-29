@@ -617,3 +617,14 @@ pub async fn fetch_index_documents_after(
         .fetch_all(pool)
         .await
 }
+
+pub async fn count_index_documents(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT
+            (SELECT COUNT(*) FROM artists WHERE status = 'verified') +
+            (SELECT COUNT(*) FROM releases WHERE status = 'verified') +
+            (SELECT COUNT(*) FROM tracks WHERE status = 'verified')",
+    )
+    .fetch_one(pool)
+    .await
+}

@@ -3,6 +3,9 @@ mod discogs;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader as StdBufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -11,10 +14,10 @@ use serde::Deserialize;
 use soundex_core::normalize::{normalize_text, parse_platform_ref};
 use soundex_db::ingest::{
     IngestArtist, IngestExternalRef, IngestFingerprint, IngestRelease, IngestReleaseTrack,
-    IngestTrack, IngestTrackArtist, fetch_index_documents_after, get_ingest_version,
-    set_ingest_version, update_popularity_scores, upsert_acoustid_fingerprints, upsert_mb_artists,
-    upsert_mb_external_refs, upsert_mb_releases, upsert_mb_tracks, upsert_release_tracks,
-    upsert_track_artists,
+    IngestTrack, IngestTrackArtist, count_index_documents, fetch_index_documents_after,
+    get_ingest_version, set_ingest_version, update_popularity_scores, upsert_acoustid_fingerprints,
+    upsert_mb_artists, upsert_mb_external_refs, upsert_mb_releases, upsert_mb_tracks,
+    upsert_release_tracks, upsert_track_artists,
 };
 use soundex_search::{SearchEngine, SearchHit};
 use tar::Archive;
@@ -29,6 +32,138 @@ use xz2::read::XzDecoder;
 
 const BATCH_SIZE: usize = 2000;
 const DEFAULT_MB_BASE_URL: &str = "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps";
+const PROGRESS_LOG_INTERVAL_MS: u64 = 5000;
+
+struct PgsqlProgress {
+    started_at: Instant,
+    total_bytes: u64,
+    completed_bytes: AtomicU64,
+    current_stage_bytes: AtomicU64,
+    last_log_ms: AtomicU64,
+    limit_per_stage: Option<usize>,
+    total_stages: usize,
+    completed_items: AtomicUsize,
+}
+
+impl PgsqlProgress {
+    fn new(total_bytes: u64, limit_per_stage: Option<usize>, total_stages: usize) -> Self {
+        Self {
+            started_at: Instant::now(),
+            total_bytes,
+            completed_bytes: AtomicU64::new(0),
+            current_stage_bytes: AtomicU64::new(0),
+            last_log_ms: AtomicU64::new(0),
+            limit_per_stage,
+            total_stages: total_stages.max(1),
+            completed_items: AtomicUsize::new(0),
+        }
+    }
+
+    fn add_bytes(&self, n: u64) {
+        self.current_stage_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn finish_stage(&self, stage_total_bytes: u64, stage_items: usize) {
+        let recorded = if stage_total_bytes > 0 {
+            stage_total_bytes
+        } else {
+            self.current_stage_bytes.load(Ordering::Relaxed)
+        };
+        self.completed_bytes.fetch_add(recorded, Ordering::Relaxed);
+        self.current_stage_bytes.store(0, Ordering::Relaxed);
+        self.completed_items
+            .fetch_add(stage_items, Ordering::Relaxed);
+    }
+
+    fn maybe_log(&self, stage: &str, stage_items: usize) {
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let last = self.last_log_ms.load(Ordering::Relaxed);
+        if elapsed_ms.saturating_sub(last) < PROGRESS_LOG_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_log_ms
+            .compare_exchange(last, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+
+        let elapsed_secs = elapsed_ms as f64 / 1000.0;
+        let done_items = self.completed_items.load(Ordering::Relaxed) + stage_items;
+
+        if let Some(limit) = self.limit_per_stage {
+            let total = (limit * self.total_stages).max(1);
+            let done = done_items.min(total);
+            let pct = (done as f64 / total as f64) * 100.0;
+            let eta = if done > 0 && done < total {
+                format_eta(elapsed_secs * (total - done) as f64 / done as f64)
+            } else {
+                "0s".to_string()
+            };
+            info!(
+                phase = "pgsql",
+                stage,
+                pgsql_pct = format!("{pct:.1}%"),
+                pgsql_eta = %eta,
+                stage_items,
+                total_items = done_items,
+                "Ingestion progress"
+            );
+        } else if self.total_bytes > 0 {
+            let done = (self.completed_bytes.load(Ordering::Relaxed)
+                + self.current_stage_bytes.load(Ordering::Relaxed))
+            .min(self.total_bytes);
+            let pct = (done as f64 / self.total_bytes as f64) * 100.0;
+            let eta = if done > 0 && done < self.total_bytes {
+                format_eta(elapsed_secs * (self.total_bytes - done) as f64 / done as f64)
+            } else if done >= self.total_bytes {
+                "0s".to_string()
+            } else {
+                "calculating".to_string()
+            };
+            info!(
+                phase = "pgsql",
+                stage,
+                pgsql_pct = format!("{pct:.1}%"),
+                pgsql_eta = %eta,
+                stage_items,
+                total_items = done_items,
+                "Ingestion progress"
+            );
+        } else {
+            info!(
+                phase = "pgsql",
+                stage,
+                stage_items,
+                total_items = done_items,
+                elapsed = %format_eta(elapsed_secs),
+                "Ingestion progress"
+            );
+        }
+    }
+}
+
+fn format_eta(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}h{m:02}m{s:02}s")
+    } else if m > 0 {
+        format!("{m}m{s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+async fn fetch_content_length(client: &reqwest::Client, url: &str) -> u64 {
+    match client.head(url).send().await {
+        Ok(res) if res.status().is_success() => res.content_length().unwrap_or(0),
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -273,6 +408,7 @@ fn collect_url_refs(
 async fn ingest_mb_artists_from_rx(
     pool: &soundex_db::PgPool,
     mut rx: mpsc::Receiver<String>,
+    progress: Option<&PgsqlProgress>,
 ) -> anyhow::Result<usize> {
     let mut artists = Vec::with_capacity(BATCH_SIZE);
     let mut refs = Vec::with_capacity(BATCH_SIZE * 2);
@@ -310,6 +446,9 @@ async fn ingest_mb_artists_from_rx(
             upsert_mb_external_refs(pool, &er).await?;
             total += artists.len();
             artists.clear();
+            if let Some(p) = progress {
+                p.maybe_log("artists", total);
+            }
         }
     }
 
@@ -326,6 +465,7 @@ async fn ingest_mb_artists_from_rx(
 async fn ingest_mb_release_groups_from_rx(
     pool: &soundex_db::PgPool,
     mut rx: mpsc::Receiver<String>,
+    progress: Option<&PgsqlProgress>,
 ) -> anyhow::Result<usize> {
     let mut releases = Vec::with_capacity(BATCH_SIZE);
     let mut refs = Vec::with_capacity(BATCH_SIZE * 2);
@@ -369,6 +509,9 @@ async fn ingest_mb_release_groups_from_rx(
             upsert_mb_external_refs(pool, &er).await?;
             total += releases.len();
             releases.clear();
+            if let Some(p) = progress {
+                p.maybe_log("release-groups", total);
+            }
         }
     }
 
@@ -385,6 +528,7 @@ async fn ingest_mb_release_groups_from_rx(
 async fn ingest_mb_recordings_from_rx(
     pool: &soundex_db::PgPool,
     mut rx: mpsc::Receiver<String>,
+    progress: Option<&PgsqlProgress>,
 ) -> anyhow::Result<usize> {
     let mut tracks = Vec::with_capacity(BATCH_SIZE);
     let mut track_artists = Vec::with_capacity(BATCH_SIZE * 2);
@@ -456,6 +600,9 @@ async fn ingest_mb_recordings_from_rx(
                 upsert_mb_external_refs(pool, &er),
             )?;
             total += t.len();
+            if let Some(p) = progress {
+                p.maybe_log("recordings", total);
+            }
         }
     }
 
@@ -508,6 +655,7 @@ fn dedup_refs(batch: Vec<IngestExternalRef>) -> Vec<IngestExternalRef> {
 async fn ingest_mb_releases_from_rx(
     pool: &soundex_db::PgPool,
     mut rx: mpsc::Receiver<String>,
+    progress: Option<&PgsqlProgress>,
 ) -> anyhow::Result<usize> {
     let mut tracks = Vec::with_capacity(BATCH_SIZE);
     let mut track_artists = Vec::with_capacity(BATCH_SIZE * 2);
@@ -590,6 +738,9 @@ async fn ingest_mb_releases_from_rx(
                 upsert_mb_external_refs(pool, &er),
             )?;
             total_tracks += t.len();
+            if let Some(p) = progress {
+                p.maybe_log("releases", total_tracks);
+            }
         }
     }
 
@@ -614,6 +765,7 @@ async fn stream_local_file_lines(
     path: &Path,
     tx: mpsc::Sender<String>,
     limit: Option<usize>,
+    progress: Option<&PgsqlProgress>,
 ) -> anyhow::Result<()> {
     let file = File::open(path).await?;
     let mut lines = BufReader::new(file).lines();
@@ -623,6 +775,9 @@ async fn stream_local_file_lines(
             && sent >= max
         {
             break;
+        }
+        if let Some(p) = progress {
+            p.add_bytes(line.len() as u64 + 1);
         }
         if tx.send(line).await.is_err() {
             break;
@@ -638,6 +793,7 @@ async fn stream_remote_tar_xz_lines(
     entry_suffix: &'static str,
     tx: mpsc::Sender<String>,
     limit: Option<usize>,
+    progress: Option<Arc<PgsqlProgress>>,
 ) -> anyhow::Result<()> {
     info!(
         url,
@@ -646,7 +802,14 @@ async fn stream_remote_tar_xz_lines(
         "Streaming remote MusicBrainz archive"
     );
     let response = client.get(url).send().await?.error_for_status()?;
-    let byte_stream = response.bytes_stream().map_err(std::io::Error::other);
+    let byte_stream = response
+        .bytes_stream()
+        .map_err(std::io::Error::other)
+        .inspect_ok(move |chunk| {
+            if let Some(p) = &progress {
+                p.add_bytes(chunk.len() as u64);
+            }
+        });
     let stream_reader = StreamReader::new(byte_stream);
     let sync_reader = SyncIoBridge::new(stream_reader);
 
@@ -784,6 +947,9 @@ async fn rebuild_tantivy_index(
     let mut writer = engine.writer(100_000_000)?;
     writer.delete_all_documents()?;
 
+    let total_docs = count_index_documents(pool).await?.max(0) as usize;
+    let started_at = Instant::now();
+    let mut last_log = Instant::now();
     let page_size = 5000i64;
     let mut total = 0usize;
 
@@ -811,11 +977,49 @@ async fn rebuild_tantivy_index(
             }
             total += rows.len();
             after_id = rows.last().map(|r| r.id);
+
+            if last_log.elapsed().as_millis() as u64 >= PROGRESS_LOG_INTERVAL_MS {
+                last_log = Instant::now();
+                let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+                let rate = total as f64 / elapsed;
+                if total_docs > 0 {
+                    let pct = ((total as f64 / total_docs as f64) * 100.0).min(100.0);
+                    let eta = if total < total_docs {
+                        format_eta(elapsed * (total_docs - total) as f64 / total as f64)
+                    } else {
+                        "0s".to_string()
+                    };
+                    info!(
+                        phase = "tantivy",
+                        tantivy_pct = format!("{pct:.1}%"),
+                        tantivy_eta = %eta,
+                        indexed = total,
+                        total = total_docs,
+                        docs_per_sec = format!("{rate:.0}"),
+                        "Tantivy index progress"
+                    );
+                } else {
+                    info!(
+                        phase = "tantivy",
+                        indexed = total,
+                        docs_per_sec = format!("{rate:.0}"),
+                        elapsed = %format_eta(elapsed),
+                        "Tantivy index progress"
+                    );
+                }
+            }
         }
     }
 
     writer.commit()?;
     engine.reload()?;
+    info!(
+        phase = "tantivy",
+        tantivy_pct = "100.0%",
+        indexed = total,
+        elapsed = %format_eta(started_at.elapsed().as_secs_f64()),
+        "Tantivy index build completed"
+    );
     Ok(total)
 }
 
@@ -866,41 +1070,99 @@ async fn run_sync(
 
     info!(version = %latest, ?limit, "Starting automated MusicBrainz sync");
 
-    let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-    let url = format!("{base}/{latest}/artist.tar.xz");
-    let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(&client, &url, "mbdump/artist", tx, limit),
-        ingest_mb_artists_from_rx(pool, rx)
+    let artist_url = format!("{base}/{latest}/artist.tar.xz");
+    let rg_url = format!("{base}/{latest}/release-group.tar.xz");
+    let release_url = format!("{base}/{latest}/release.tar.xz");
+    let recording_url = format!("{base}/{latest}/recording.tar.xz");
+
+    let (artist_len, rg_len, release_len, recording_len) = tokio::join!(
+        fetch_content_length(&client, &artist_url),
+        fetch_content_length(&client, &rg_url),
+        fetch_content_length(&client, &release_url),
+        fetch_content_length(&client, &recording_url),
     );
-    stream_res?;
-    info!(count = db_res?, "Synced MusicBrainz artists");
+    let total_pgsql_bytes = artist_len + rg_len + release_len + recording_len;
+    let progress = Arc::new(PgsqlProgress::new(total_pgsql_bytes, limit, 4));
 
     let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-    let url = format!("{base}/{latest}/release-group.tar.xz");
     let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(&client, &url, "mbdump/release-group", tx, limit),
-        ingest_mb_release_groups_from_rx(pool, rx)
+        stream_remote_tar_xz_lines(
+            &client,
+            &artist_url,
+            "mbdump/artist",
+            tx,
+            limit,
+            Some(Arc::clone(&progress)),
+        ),
+        ingest_mb_artists_from_rx(pool, rx, Some(&progress))
     );
     stream_res?;
-    info!(count = db_res?, "Synced MusicBrainz release-groups");
+    let artist_count = db_res?;
+    progress.finish_stage(artist_len, artist_count);
+    info!(count = artist_count, "Synced MusicBrainz artists");
 
     let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-    let url = format!("{base}/{latest}/release.tar.xz");
     let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(&client, &url, "mbdump/release", tx, limit),
-        ingest_mb_releases_from_rx(pool, rx)
+        stream_remote_tar_xz_lines(
+            &client,
+            &rg_url,
+            "mbdump/release-group",
+            tx,
+            limit,
+            Some(Arc::clone(&progress)),
+        ),
+        ingest_mb_release_groups_from_rx(pool, rx, Some(&progress))
     );
     stream_res?;
-    info!(tracks = db_res?, "Synced MusicBrainz releases & tracklists");
+    let rg_count = db_res?;
+    progress.finish_stage(rg_len, rg_count);
+    info!(count = rg_count, "Synced MusicBrainz release-groups");
 
     let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-    let url = format!("{base}/{latest}/recording.tar.xz");
     let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(&client, &url, "mbdump/recording", tx, limit),
-        ingest_mb_recordings_from_rx(pool, rx)
+        stream_remote_tar_xz_lines(
+            &client,
+            &release_url,
+            "mbdump/release",
+            tx,
+            limit,
+            Some(Arc::clone(&progress)),
+        ),
+        ingest_mb_releases_from_rx(pool, rx, Some(&progress))
     );
     stream_res?;
-    info!(count = db_res?, "Synced standalone MusicBrainz recordings");
+    let release_tracks_count = db_res?;
+    progress.finish_stage(release_len, release_tracks_count);
+    info!(
+        tracks = release_tracks_count,
+        "Synced MusicBrainz releases & tracklists"
+    );
+
+    let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+    let (stream_res, db_res) = tokio::join!(
+        stream_remote_tar_xz_lines(
+            &client,
+            &recording_url,
+            "mbdump/recording",
+            tx,
+            limit,
+            Some(Arc::clone(&progress)),
+        ),
+        ingest_mb_recordings_from_rx(pool, rx, Some(&progress))
+    );
+    stream_res?;
+    let recording_count = db_res?;
+    progress.finish_stage(recording_len, recording_count);
+    info!(
+        count = recording_count,
+        "Synced standalone MusicBrainz recordings"
+    );
+    info!(
+        phase = "pgsql",
+        pgsql_pct = "100.0%",
+        elapsed = %format_eta(progress.started_at.elapsed().as_secs_f64()),
+        "PostgreSQL ingestion completed"
+    );
 
     if limit.is_none() {
         set_ingest_version(pool, "musicbrainz", &latest).await?;
@@ -950,48 +1212,89 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         }
         Command::Musicbrainz { dump_dir, limit } => {
-            if let Some(path) = resolve_dump_file(&dump_dir, "artist") {
+            let artist_path = resolve_dump_file(&dump_dir, "artist");
+            let rg_path = resolve_dump_file(&dump_dir, "release-group");
+            let release_path = resolve_dump_file(&dump_dir, "release");
+            let recording_path = resolve_dump_file(&dump_dir, "recording");
+
+            let file_len = |p: &Option<PathBuf>| -> u64 {
+                p.as_ref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            };
+            let artist_len = file_len(&artist_path);
+            let rg_len = file_len(&rg_path);
+            let release_len = file_len(&release_path);
+            let recording_len = file_len(&recording_path);
+            let stages = [&artist_path, &rg_path, &release_path, &recording_path]
+                .into_iter()
+                .filter(|p| p.is_some())
+                .count();
+            let progress = PgsqlProgress::new(
+                artist_len + rg_len + release_len + recording_len,
+                limit,
+                stages,
+            );
+
+            if let Some(path) = artist_path {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
-                    stream_local_file_lines(&path, tx, limit),
-                    ingest_mb_artists_from_rx(&pool, rx)
+                    stream_local_file_lines(&path, tx, limit, Some(&progress)),
+                    ingest_mb_artists_from_rx(&pool, rx, Some(&progress))
                 );
                 s?;
-                info!(count = d?, ?path, "Ingested MusicBrainz artists");
+                let count = d?;
+                progress.finish_stage(artist_len, count);
+                info!(count, ?path, "Ingested MusicBrainz artists");
             } else {
                 warn!(?dump_dir, "No MusicBrainz artist dump found");
             }
-            if let Some(path) = resolve_dump_file(&dump_dir, "release-group") {
+            if let Some(path) = rg_path {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
-                    stream_local_file_lines(&path, tx, limit),
-                    ingest_mb_release_groups_from_rx(&pool, rx)
+                    stream_local_file_lines(&path, tx, limit, Some(&progress)),
+                    ingest_mb_release_groups_from_rx(&pool, rx, Some(&progress))
                 );
                 s?;
-                info!(count = d?, ?path, "Ingested MusicBrainz release-groups");
+                let count = d?;
+                progress.finish_stage(rg_len, count);
+                info!(count, ?path, "Ingested MusicBrainz release-groups");
             } else {
                 warn!(?dump_dir, "No MusicBrainz release-group dump found");
             }
-            if let Some(path) = resolve_dump_file(&dump_dir, "release") {
+            if let Some(path) = release_path {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
-                    stream_local_file_lines(&path, tx, limit),
-                    ingest_mb_releases_from_rx(&pool, rx)
+                    stream_local_file_lines(&path, tx, limit, Some(&progress)),
+                    ingest_mb_releases_from_rx(&pool, rx, Some(&progress))
                 );
                 s?;
-                info!(tracks = d?, ?path, "Ingested MusicBrainz releases");
+                let count = d?;
+                progress.finish_stage(release_len, count);
+                info!(tracks = count, ?path, "Ingested MusicBrainz releases");
+            } else {
+                warn!(?dump_dir, "No MusicBrainz release dump found");
             }
-            if let Some(path) = resolve_dump_file(&dump_dir, "recording") {
+            if let Some(path) = recording_path {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
-                    stream_local_file_lines(&path, tx, limit),
-                    ingest_mb_recordings_from_rx(&pool, rx)
+                    stream_local_file_lines(&path, tx, limit, Some(&progress)),
+                    ingest_mb_recordings_from_rx(&pool, rx, Some(&progress))
                 );
                 s?;
-                info!(count = d?, ?path, "Ingested MusicBrainz recordings");
+                let count = d?;
+                progress.finish_stage(recording_len, count);
+                info!(count, ?path, "Ingested MusicBrainz recordings");
             } else {
                 warn!(?dump_dir, "No MusicBrainz recording dump found");
             }
+            info!(
+                phase = "pgsql",
+                pgsql_pct = "100.0%",
+                elapsed = %format_eta(progress.started_at.elapsed().as_secs_f64()),
+                "PostgreSQL ingestion completed"
+            );
         }
         Command::Listenbrainz { dump_path, target } => {
             let updated = ingest_listenbrainz(&pool, &dump_path, target).await?;
