@@ -350,7 +350,9 @@ async fn upsert_external_refs_with_origin(
          ON CONFLICT (platform, external_id) DO UPDATE SET
            url = COALESCE(EXCLUDED.url, external_refs.url),
            updated_at = NOW()
-         WHERE external_refs.origin = $9",
+         WHERE external_refs.origin = $9
+           AND EXCLUDED.url IS NOT NULL
+           AND external_refs.url IS DISTINCT FROM EXCLUDED.url",
     )
     .bind(&ids)
     .bind(&artist_ids)
