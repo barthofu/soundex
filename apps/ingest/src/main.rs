@@ -1,11 +1,11 @@
 mod discogs;
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader as StdBufReader};
+use std::io::{BufRead, BufReader as StdBufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -21,8 +21,8 @@ use soundex_db::ingest::{
 };
 use soundex_search::{SearchEngine, SearchHit};
 use tar::Archive;
-use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::fs::{File, OpenOptions};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 use tracing::{info, warn};
@@ -32,7 +32,10 @@ use xz2::read::XzDecoder;
 
 const BATCH_SIZE: usize = 2000;
 const DEFAULT_MB_BASE_URL: &str = "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps";
+const DEFAULT_CACHE_DIR: &str = "./data/cache/musicbrainz";
 const PROGRESS_LOG_INTERVAL_MS: u64 = 5000;
+const MAX_DOWNLOAD_RETRIES: u32 = 12;
+const MAX_RETRY_BACKOFF_SECS: u64 = 60;
 
 struct PgsqlProgress {
     started_at: Instant,
@@ -190,16 +193,21 @@ enum PopularityTarget {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// End-to-end automated sync: fetch LATEST MusicBrainz JSON dumps, stream-ingest, rebuild Tantivy, reload API
+    /// End-to-end automated sync: fetch LATEST MusicBrainz JSON dumps, ingest (with Range resume), rebuild Tantivy, reload API
     Sync {
         #[arg(long, env = "MUSICBRAINZ_DUMP_BASE_URL", default_value = DEFAULT_MB_BASE_URL)]
         mb_base_url: String,
         #[arg(long, env = "SOUNDEX_INDEX_DIR", default_value = "./data/tantivy")]
         index_dir: PathBuf,
+        #[arg(long, env = "SOUNDEX_INGEST_CACHE_DIR", default_value = DEFAULT_CACHE_DIR)]
+        cache_dir: PathBuf,
         #[arg(long, env = "SOUNDEX_API_RELOAD_URL")]
         api_reload_url: Option<String>,
         #[arg(long)]
         force: bool,
+        /// Keep downloaded .tar.xz archives after each stage completes
+        #[arg(long)]
+        keep_archives: bool,
         /// Optional max records per dump file for fast test runs (also via SOUNDEX_INGEST_LIMIT)
         #[arg(long, env = "SOUNDEX_INGEST_LIMIT")]
         limit: Option<usize>,
@@ -793,6 +801,279 @@ async fn stream_local_file_lines(
     Ok(())
 }
 
+struct CountingReader<R> {
+    inner: R,
+    progress: Option<Arc<PgsqlProgress>>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0
+            && let Some(p) = &self.progress
+        {
+            p.add_bytes(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+fn archive_part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
+async fn download_file_with_resume(
+    client: &reqwest::Client,
+    url: &str,
+    dest_path: &Path,
+    expected_len: u64,
+) -> anyhow::Result<u64> {
+    if let Some(parent) = dest_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    if let Ok(meta) = tokio::fs::metadata(dest_path).await {
+        let existing_len = meta.len();
+        if existing_len > 0 && (expected_len == 0 || existing_len == expected_len) {
+            info!(path = ?dest_path, bytes = existing_len, "Reusing already downloaded archive");
+            return Ok(existing_len);
+        }
+    }
+
+    let part_path = archive_part_path(dest_path);
+    let started_at = Instant::now();
+    let mut last_log = Instant::now();
+    let mut attempts = 0u32;
+
+    loop {
+        let mut downloaded = tokio::fs::metadata(&part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        if expected_len > 0 && downloaded == expected_len {
+            tokio::fs::rename(&part_path, dest_path).await?;
+            info!(
+                phase = "download",
+                path = ?dest_path,
+                bytes = downloaded,
+                "Archive download already complete"
+            );
+            return Ok(downloaded);
+        }
+
+        let mut req = client.get(url);
+        if downloaded > 0 {
+            info!(url, offset = downloaded, "Resuming archive download");
+            req = req.header(reqwest::header::RANGE, format!("bytes={downloaded}-"));
+        } else {
+            info!(url, path = ?part_path, "Starting archive download");
+        }
+
+        let response = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                attempts += 1;
+                if attempts > MAX_DOWNLOAD_RETRIES {
+                    return Err(err).context("Exceeded max download retries sending HTTP request");
+                }
+                let backoff = Duration::from_secs(
+                    (2u64.saturating_pow(attempts.min(6))).min(MAX_RETRY_BACKOFF_SECS),
+                );
+                warn!(
+                    url,
+                    attempt = attempts,
+                    max_attempts = MAX_DOWNLOAD_RETRIES,
+                    retry_in_secs = backoff.as_secs(),
+                    error = %err,
+                    "Download request failed; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
+
+        let status = response.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            if expected_len > 0 && downloaded >= expected_len {
+                tokio::fs::rename(&part_path, dest_path).await?;
+                return Ok(downloaded);
+            }
+            warn!(url, offset = downloaded, "Server returned 416; restarting download");
+            let _ = tokio::fs::remove_file(&part_path).await;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("HTTP {status} while downloading {url}"));
+        }
+
+        let append = status == reqwest::StatusCode::PARTIAL_CONTENT && downloaded > 0;
+        if status == reqwest::StatusCode::OK && downloaded > 0 {
+            warn!(
+                url,
+                "Server ignored Range header and returned 200 OK; restarting download from 0"
+            );
+            downloaded = 0;
+        }
+
+        let mut file = if append {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_path)
+                .await?
+        } else {
+            File::create(&part_path).await?
+        };
+
+        let mut stream = response.bytes_stream();
+        let mut stream_err: Option<reqwest::Error> = None;
+
+        while let Some(chunk_res) = futures_util::StreamExt::next(&mut stream).await {
+            match chunk_res {
+                Ok(chunk) => {
+                    file.write_all(&chunk).await?;
+                    downloaded += chunk.len() as u64;
+                    if last_log.elapsed().as_millis() as u64 >= PROGRESS_LOG_INTERVAL_MS {
+                        last_log = Instant::now();
+                        let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+                        let mb = downloaded as f64 / (1024.0 * 1024.0);
+                        if expected_len > 0 {
+                            let pct = ((downloaded as f64 / expected_len as f64) * 100.0).min(100.0);
+                            let total_mb = expected_len as f64 / (1024.0 * 1024.0);
+                            info!(
+                                phase = "download",
+                                download_pct = format!("{pct:.1}%"),
+                                downloaded_mb = format!("{mb:.1}"),
+                                total_mb = format!("{total_mb:.1}"),
+                                elapsed = %format_eta(elapsed),
+                                "Archive download progress"
+                            );
+                        } else {
+                            info!(
+                                phase = "download",
+                                downloaded_mb = format!("{mb:.1}"),
+                                elapsed = %format_eta(elapsed),
+                                "Archive download progress"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    stream_err = Some(err);
+                    break;
+                }
+            }
+        }
+
+        file.flush().await?;
+        drop(file);
+
+        if let Some(err) = stream_err {
+            attempts += 1;
+            if attempts > MAX_DOWNLOAD_RETRIES {
+                return Err(err).context("Exceeded max download retries reading response body");
+            }
+            let backoff = Duration::from_secs(
+                (2u64.saturating_pow(attempts.min(6))).min(MAX_RETRY_BACKOFF_SECS),
+            );
+            warn!(
+                url,
+                downloaded,
+                attempt = attempts,
+                max_attempts = MAX_DOWNLOAD_RETRIES,
+                retry_in_secs = backoff.as_secs(),
+                error = %err,
+                "Download stream interrupted; will resume with HTTP Range"
+            );
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+
+        if expected_len > 0 && downloaded < expected_len {
+            attempts += 1;
+            if attempts > MAX_DOWNLOAD_RETRIES {
+                return Err(anyhow::anyhow!(
+                    "Download ended prematurely for {url}: got {downloaded}/{expected_len} bytes"
+                ));
+            }
+            let backoff = Duration::from_secs(
+                (2u64.saturating_pow(attempts.min(6))).min(MAX_RETRY_BACKOFF_SECS),
+            );
+            warn!(
+                url,
+                downloaded,
+                expected_len,
+                attempt = attempts,
+                retry_in_secs = backoff.as_secs(),
+                "Download ended before Content-Length; resuming"
+            );
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+
+        tokio::fs::rename(&part_path, dest_path).await?;
+        info!(
+            phase = "download",
+            path = ?dest_path,
+            downloaded_mb = format!("{:.1}", downloaded as f64 / (1024.0 * 1024.0)),
+            elapsed = %format_eta(started_at.elapsed().as_secs_f64()),
+            "Archive download completed"
+        );
+        return Ok(downloaded);
+    }
+}
+
+async fn stream_local_tar_xz_lines(
+    path: PathBuf,
+    entry_suffix: &'static str,
+    tx: mpsc::Sender<String>,
+    limit: Option<usize>,
+    progress: Option<Arc<PgsqlProgress>>,
+) -> anyhow::Result<()> {
+    info!(
+        path = ?path,
+        entry_suffix,
+        ?limit,
+        "Ingesting local MusicBrainz archive"
+    );
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let file = std::fs::File::open(&path)?;
+        let counting = CountingReader {
+            inner: file,
+            progress,
+        };
+        let buffered = StdBufReader::with_capacity(256 * 1024, counting);
+        let decoder = XzDecoder::new(buffered);
+        let mut archive = Archive::new(decoder);
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let entry_path = entry.path()?.to_string_lossy().to_string();
+            if entry_path == entry_suffix || entry_path.ends_with(&format!("/{entry_suffix}")) {
+                let reader = StdBufReader::with_capacity(256 * 1024, entry);
+                for (sent, line) in reader.lines().enumerate() {
+                    if let Some(max) = limit
+                        && sent >= max
+                    {
+                        break;
+                    }
+                    if tx.blocking_send(line?).is_err() {
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        Ok(())
+    })
+    .await??;
+
+    Ok(())
+}
+
 async fn stream_remote_tar_xz_lines(
     client: &reqwest::Client,
     url: &str,
@@ -1043,16 +1324,46 @@ async fn notify_api_reload(client: &reqwest::Client, url: &str) {
     }
 }
 
+async fn stage_already_synced(
+    pool: &soundex_db::PgPool,
+    stage_key: &str,
+    latest: &str,
+    force: bool,
+    limit: Option<usize>,
+) -> anyhow::Result<bool> {
+    if force || limit.is_some() {
+        return Ok(false);
+    }
+    Ok(get_ingest_version(pool, stage_key).await?.as_deref() == Some(latest))
+}
+
+async fn cleanup_archive_if_needed(path: &Path, keep_archives: bool) {
+    if keep_archives {
+        return;
+    }
+    if let Err(err) = tokio::fs::remove_file(path).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(path = ?path, error = %err, "Failed to remove temporary archive after ingestion");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_sync(
     pool: &soundex_db::PgPool,
     mb_base_url: &str,
     index_dir: &Path,
+    cache_dir: &Path,
     api_reload_url: Option<&str>,
     force: bool,
+    keep_archives: bool,
     limit: Option<usize>,
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .user_agent("soundex-ingest/0.1.0")
+        .tcp_keepalive(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(120))
         .build()?;
     let base = mb_base_url.trim_end_matches('/');
     let latest_url = format!("{base}/LATEST");
@@ -1074,7 +1385,13 @@ async fn run_sync(
         return Ok(());
     }
 
-    info!(version = %latest, ?limit, "Starting automated MusicBrainz sync");
+    info!(
+        version = %latest,
+        ?limit,
+        ?cache_dir,
+        keep_archives,
+        "Starting automated MusicBrainz sync"
+    );
 
     let artist_url = format!("{base}/{latest}/artist.tar.xz");
     let rg_url = format!("{base}/{latest}/release-group.tar.xz");
@@ -1089,80 +1406,187 @@ async fn run_sync(
     );
     let total_pgsql_bytes = artist_len + rg_len + release_len + recording_len;
     let progress = Arc::new(PgsqlProgress::new(total_pgsql_bytes, limit, 4));
+    let version_cache_dir = cache_dir.join(&latest);
 
-    let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-    let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(
-            &client,
-            &artist_url,
-            "mbdump/artist",
-            tx,
-            limit,
-            Some(Arc::clone(&progress)),
-        ),
-        ingest_mb_artists_from_rx(pool, rx, Some(&progress))
-    );
-    stream_res?;
-    let artist_count = db_res?;
-    progress.finish_stage(artist_len, artist_count);
-    info!(count = artist_count, "Synced MusicBrainz artists");
+    // Stage 1: artists
+    if stage_already_synced(pool, "musicbrainz:artist", &latest, force, limit).await? {
+        info!(version = %latest, "MusicBrainz artists already synced for this version; skipping");
+        progress.finish_stage(artist_len, 0);
+    } else {
+        let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+        let artist_count = if limit.is_some() {
+            let (stream_res, db_res) = tokio::join!(
+                stream_remote_tar_xz_lines(
+                    &client,
+                    &artist_url,
+                    "mbdump/artist",
+                    tx,
+                    limit,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_artists_from_rx(pool, rx, Some(&progress))
+            );
+            stream_res?;
+            db_res?
+        } else {
+            let archive_path = version_cache_dir.join("artist.tar.xz");
+            download_file_with_resume(&client, &artist_url, &archive_path, artist_len).await?;
+            let (stream_res, db_res) = tokio::join!(
+                stream_local_tar_xz_lines(
+                    archive_path.clone(),
+                    "mbdump/artist",
+                    tx,
+                    None,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_artists_from_rx(pool, rx, Some(&progress))
+            );
+            stream_res?;
+            let count = db_res?;
+            set_ingest_version(pool, "musicbrainz:artist", &latest).await?;
+            cleanup_archive_if_needed(&archive_path, keep_archives).await;
+            count
+        };
+        progress.finish_stage(artist_len, artist_count);
+        info!(count = artist_count, "Synced MusicBrainz artists");
+    }
 
-    let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-    let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(
-            &client,
-            &rg_url,
-            "mbdump/release-group",
-            tx,
-            limit,
-            Some(Arc::clone(&progress)),
-        ),
-        ingest_mb_release_groups_from_rx(pool, rx, Some(&progress))
-    );
-    stream_res?;
-    let rg_count = db_res?;
-    progress.finish_stage(rg_len, rg_count);
-    info!(count = rg_count, "Synced MusicBrainz release-groups");
+    // Stage 2: release-groups
+    if stage_already_synced(pool, "musicbrainz:release-group", &latest, force, limit).await? {
+        info!(version = %latest, "MusicBrainz release-groups already synced for this version; skipping");
+        progress.finish_stage(rg_len, 0);
+    } else {
+        let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+        let rg_count = if limit.is_some() {
+            let (stream_res, db_res) = tokio::join!(
+                stream_remote_tar_xz_lines(
+                    &client,
+                    &rg_url,
+                    "mbdump/release-group",
+                    tx,
+                    limit,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_release_groups_from_rx(pool, rx, Some(&progress))
+            );
+            stream_res?;
+            db_res?
+        } else {
+            let archive_path = version_cache_dir.join("release-group.tar.xz");
+            download_file_with_resume(&client, &rg_url, &archive_path, rg_len).await?;
+            let (stream_res, db_res) = tokio::join!(
+                stream_local_tar_xz_lines(
+                    archive_path.clone(),
+                    "mbdump/release-group",
+                    tx,
+                    None,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_release_groups_from_rx(pool, rx, Some(&progress))
+            );
+            stream_res?;
+            let count = db_res?;
+            set_ingest_version(pool, "musicbrainz:release-group", &latest).await?;
+            cleanup_archive_if_needed(&archive_path, keep_archives).await;
+            count
+        };
+        progress.finish_stage(rg_len, rg_count);
+        info!(count = rg_count, "Synced MusicBrainz release-groups");
+    }
 
-    let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-    let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(
-            &client,
-            &release_url,
-            "mbdump/release",
-            tx,
-            limit,
-            Some(Arc::clone(&progress)),
-        ),
-        ingest_mb_releases_from_rx(pool, rx, Some(&progress))
-    );
-    stream_res?;
-    let release_tracks_count = db_res?;
-    progress.finish_stage(release_len, release_tracks_count);
-    info!(
-        tracks = release_tracks_count,
-        "Synced MusicBrainz releases & tracklists"
-    );
+    // Stage 3: releases & tracklists
+    if stage_already_synced(pool, "musicbrainz:release", &latest, force, limit).await? {
+        info!(version = %latest, "MusicBrainz releases already synced for this version; skipping");
+        progress.finish_stage(release_len, 0);
+    } else {
+        let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+        let release_tracks_count = if limit.is_some() {
+            let (stream_res, db_res) = tokio::join!(
+                stream_remote_tar_xz_lines(
+                    &client,
+                    &release_url,
+                    "mbdump/release",
+                    tx,
+                    limit,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_releases_from_rx(pool, rx, Some(&progress))
+            );
+            stream_res?;
+            db_res?
+        } else {
+            let archive_path = version_cache_dir.join("release.tar.xz");
+            download_file_with_resume(&client, &release_url, &archive_path, release_len).await?;
+            let (stream_res, db_res) = tokio::join!(
+                stream_local_tar_xz_lines(
+                    archive_path.clone(),
+                    "mbdump/release",
+                    tx,
+                    None,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_releases_from_rx(pool, rx, Some(&progress))
+            );
+            stream_res?;
+            let count = db_res?;
+            set_ingest_version(pool, "musicbrainz:release", &latest).await?;
+            cleanup_archive_if_needed(&archive_path, keep_archives).await;
+            count
+        };
+        progress.finish_stage(release_len, release_tracks_count);
+        info!(
+            tracks = release_tracks_count,
+            "Synced MusicBrainz releases & tracklists"
+        );
+    }
 
-    let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-    let (stream_res, db_res) = tokio::join!(
-        stream_remote_tar_xz_lines(
-            &client,
-            &recording_url,
-            "mbdump/recording",
-            tx,
-            limit,
-            Some(Arc::clone(&progress)),
-        ),
-        ingest_mb_recordings_from_rx(pool, rx, Some(&progress))
-    );
-    stream_res?;
-    let recording_count = db_res?;
-    progress.finish_stage(recording_len, recording_count);
-    info!(
-        count = recording_count,
-        "Synced standalone MusicBrainz recordings"
-    );
+    // Stage 4: standalone recordings
+    if stage_already_synced(pool, "musicbrainz:recording", &latest, force, limit).await? {
+        info!(version = %latest, "MusicBrainz recordings already synced for this version; skipping");
+        progress.finish_stage(recording_len, 0);
+    } else {
+        let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+        let recording_count = if limit.is_some() {
+            let (stream_res, db_res) = tokio::join!(
+                stream_remote_tar_xz_lines(
+                    &client,
+                    &recording_url,
+                    "mbdump/recording",
+                    tx,
+                    limit,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_recordings_from_rx(pool, rx, Some(&progress))
+            );
+            stream_res?;
+            db_res?
+        } else {
+            let archive_path = version_cache_dir.join("recording.tar.xz");
+            download_file_with_resume(&client, &recording_url, &archive_path, recording_len)
+                .await?;
+            let (stream_res, db_res) = tokio::join!(
+                stream_local_tar_xz_lines(
+                    archive_path.clone(),
+                    "mbdump/recording",
+                    tx,
+                    None,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_recordings_from_rx(pool, rx, Some(&progress))
+            );
+            stream_res?;
+            let count = db_res?;
+            set_ingest_version(pool, "musicbrainz:recording", &latest).await?;
+            cleanup_archive_if_needed(&archive_path, keep_archives).await;
+            count
+        };
+        progress.finish_stage(recording_len, recording_count);
+        info!(
+            count = recording_count,
+            "Synced standalone MusicBrainz recordings"
+        );
+    }
+
     info!(
         phase = "pgsql",
         pgsql_pct = "100.0%",
@@ -1172,6 +1596,9 @@ async fn run_sync(
 
     if limit.is_none() {
         set_ingest_version(pool, "musicbrainz", &latest).await?;
+        if !keep_archives {
+            let _ = tokio::fs::remove_dir(&version_cache_dir).await;
+        }
     } else {
         info!("Test limit active (SOUNDEX_INGEST_LIMIT); skipping ingest_state version update");
     }
@@ -1203,16 +1630,20 @@ async fn main() -> anyhow::Result<()> {
         Command::Sync {
             mb_base_url,
             index_dir,
+            cache_dir,
             api_reload_url,
             force,
+            keep_archives,
             limit,
         } => {
             run_sync(
                 &pool,
                 &mb_base_url,
                 &index_dir,
+                &cache_dir,
                 api_reload_url.as_deref(),
                 force,
+                keep_archives,
                 limit,
             )
             .await?;
