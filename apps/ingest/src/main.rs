@@ -30,7 +30,7 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 use xz2::read::XzDecoder;
 
-const BATCH_SIZE: usize = 2000;
+const BATCH_SIZE: usize = 4000;
 const DEFAULT_MB_BASE_URL: &str = "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps";
 const DEFAULT_CACHE_DIR: &str = "./data/cache/musicbrainz";
 const PROGRESS_LOG_INTERVAL_MS: u64 = 5000;
@@ -542,11 +542,16 @@ async fn ingest_mb_release_groups_from_rx(
 async fn ingest_mb_recordings_from_rx(
     pool: &soundex_db::PgPool,
     mut rx: mpsc::Receiver<String>,
+    insert_release_tracks: bool,
     progress: Option<&PgsqlProgress>,
 ) -> anyhow::Result<usize> {
     let mut tracks = Vec::with_capacity(BATCH_SIZE);
     let mut track_artists = Vec::with_capacity(BATCH_SIZE * 2);
-    let mut release_tracks = Vec::with_capacity(BATCH_SIZE * 2);
+    let mut release_tracks = Vec::with_capacity(if insert_release_tracks {
+        BATCH_SIZE * 2
+    } else {
+        0
+    });
     let mut refs = Vec::with_capacity(BATCH_SIZE * 2);
     let mut total = 0usize;
 
@@ -579,14 +584,16 @@ async fn ingest_mb_recordings_from_rx(
                 });
             }
         }
-        for rel in &parsed.releases {
-            if let Some(rg) = &rel.release_group {
-                release_tracks.push(IngestReleaseTrack {
-                    release_id: rg.id,
-                    track_id: parsed.id,
-                    disc_number: 1,
-                    track_number: 1,
-                });
+        if insert_release_tracks {
+            for rel in &parsed.releases {
+                if let Some(rg) = &rel.release_group {
+                    release_tracks.push(IngestReleaseTrack {
+                        release_id: rg.id,
+                        track_id: parsed.id,
+                        disc_number: 1,
+                        track_number: 1,
+                    });
+                }
             }
         }
 
@@ -669,13 +676,18 @@ fn dedup_refs(batch: Vec<IngestExternalRef>) -> Vec<IngestExternalRef> {
 async fn ingest_mb_releases_from_rx(
     pool: &soundex_db::PgPool,
     mut rx: mpsc::Receiver<String>,
+    release_tracks_only: bool,
     progress: Option<&PgsqlProgress>,
 ) -> anyhow::Result<usize> {
-    let mut tracks = Vec::with_capacity(BATCH_SIZE);
-    let mut track_artists = Vec::with_capacity(BATCH_SIZE * 2);
+    let mut tracks = Vec::with_capacity(if release_tracks_only { 0 } else { BATCH_SIZE });
+    let mut track_artists = Vec::with_capacity(if release_tracks_only {
+        0
+    } else {
+        BATCH_SIZE * 2
+    });
     let mut release_tracks = Vec::with_capacity(BATCH_SIZE * 2);
     let mut refs = Vec::with_capacity(BATCH_SIZE * 2);
-    let mut total_tracks = 0usize;
+    let mut total = 0usize;
 
     while let Some(line) = rx.recv().await {
         if line.trim().is_empty() {
@@ -696,6 +708,17 @@ async fn ingest_mb_releases_from_rx(
                     continue;
                 };
                 let track_number = mtrack.position.unwrap_or(1).max(1);
+                if let Some(release_id) = rg_id {
+                    release_tracks.push(IngestReleaseTrack {
+                        release_id,
+                        track_id: rec.id,
+                        disc_number,
+                        track_number,
+                    });
+                }
+                if release_tracks_only {
+                    continue;
+                }
                 refs.push(IngestExternalRef {
                     id: Uuid::now_v7(),
                     artist_id: None,
@@ -718,14 +741,6 @@ async fn ingest_mb_releases_from_rx(
                         });
                     }
                 }
-                if let Some(release_id) = rg_id {
-                    release_tracks.push(IngestReleaseTrack {
-                        release_id,
-                        track_id: rec.id,
-                        disc_number,
-                        track_number,
-                    });
-                }
                 tracks.push(IngestTrack {
                     id: rec.id,
                     title: normalize_text(&rec.title),
@@ -740,39 +755,58 @@ async fn ingest_mb_releases_from_rx(
             }
         }
 
-        if tracks.len() >= BATCH_SIZE {
-            let t = dedup_tracks(std::mem::take(&mut tracks));
-            let ta = dedup_track_artists(std::mem::take(&mut track_artists));
+        if release_tracks.len() >= BATCH_SIZE
+            || tracks.len() >= BATCH_SIZE
+            || refs.len() >= BATCH_SIZE
+        {
             let rt = dedup_release_tracks(std::mem::take(&mut release_tracks));
             let er = dedup_refs(std::mem::take(&mut refs));
+            if release_tracks_only {
+                tokio::try_join!(
+                    upsert_release_tracks(pool, &rt),
+                    upsert_mb_external_refs(pool, &er),
+                )?;
+                total += rt.len();
+            } else {
+                let t = dedup_tracks(std::mem::take(&mut tracks));
+                let ta = dedup_track_artists(std::mem::take(&mut track_artists));
+                upsert_mb_tracks(pool, &t).await?;
+                tokio::try_join!(
+                    upsert_track_artists(pool, &ta),
+                    upsert_release_tracks(pool, &rt),
+                    upsert_mb_external_refs(pool, &er),
+                )?;
+                total += t.len();
+            }
+            if let Some(p) = progress {
+                p.maybe_log("releases", total);
+            }
+        }
+    }
+
+    if !release_tracks.is_empty() || !tracks.is_empty() || !refs.is_empty() {
+        let rt = dedup_release_tracks(release_tracks);
+        let er = dedup_refs(refs);
+        if release_tracks_only {
+            tokio::try_join!(
+                upsert_release_tracks(pool, &rt),
+                upsert_mb_external_refs(pool, &er),
+            )?;
+            total += rt.len();
+        } else {
+            let t = dedup_tracks(tracks);
+            let ta = dedup_track_artists(track_artists);
             upsert_mb_tracks(pool, &t).await?;
             tokio::try_join!(
                 upsert_track_artists(pool, &ta),
                 upsert_release_tracks(pool, &rt),
                 upsert_mb_external_refs(pool, &er),
             )?;
-            total_tracks += t.len();
-            if let Some(p) = progress {
-                p.maybe_log("releases", total_tracks);
-            }
+            total += t.len();
         }
     }
 
-    if !tracks.is_empty() || !refs.is_empty() {
-        let t = dedup_tracks(tracks);
-        let ta = dedup_track_artists(track_artists);
-        let rt = dedup_release_tracks(release_tracks);
-        let er = dedup_refs(refs);
-        upsert_mb_tracks(pool, &t).await?;
-        tokio::try_join!(
-            upsert_track_artists(pool, &ta),
-            upsert_release_tracks(pool, &rt),
-            upsert_mb_external_refs(pool, &er),
-        )?;
-        total_tracks += t.len();
-    }
-
-    Ok(total_tracks)
+    Ok(total)
 }
 
 async fn stream_local_file_lines(
@@ -1494,58 +1528,13 @@ async fn run_sync(
         info!(count = rg_count, "Synced MusicBrainz release-groups");
     }
 
-    // Stage 3: releases & tracklists
-    if stage_already_synced(pool, "musicbrainz:release", &latest, force, limit).await? {
-        info!(version = %latest, "MusicBrainz releases already synced for this version; skipping");
-        progress.finish_stage(release_len, 0);
-    } else {
-        let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-        let release_tracks_count = if limit.is_some() {
-            let (stream_res, db_res) = tokio::join!(
-                stream_remote_tar_xz_lines(
-                    &client,
-                    &release_url,
-                    "mbdump/release",
-                    tx,
-                    limit,
-                    Some(Arc::clone(&progress)),
-                ),
-                ingest_mb_releases_from_rx(pool, rx, Some(&progress))
-            );
-            stream_res?;
-            db_res?
-        } else {
-            let archive_path = version_cache_dir.join("release.tar.xz");
-            download_file_with_resume(&client, &release_url, &archive_path, release_len).await?;
-            let (stream_res, db_res) = tokio::join!(
-                stream_local_tar_xz_lines(
-                    archive_path.clone(),
-                    "mbdump/release",
-                    tx,
-                    None,
-                    Some(Arc::clone(&progress)),
-                ),
-                ingest_mb_releases_from_rx(pool, rx, Some(&progress))
-            );
-            stream_res?;
-            let count = db_res?;
-            set_ingest_version(pool, "musicbrainz:release", &latest).await?;
-            cleanup_archive_if_needed(&archive_path, keep_archives).await;
-            count
-        };
-        progress.finish_stage(release_len, release_tracks_count);
-        info!(
-            tracks = release_tracks_count,
-            "Synced MusicBrainz releases & tracklists"
-        );
-    }
-
-    // Stage 4: standalone recordings
+    // Stage 3: standalone recordings (before releases so tracks/artists/refs are written once)
     if stage_already_synced(pool, "musicbrainz:recording", &latest, force, limit).await? {
         info!(version = %latest, "MusicBrainz recordings already synced for this version; skipping");
         progress.finish_stage(recording_len, 0);
     } else {
         let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+        let insert_release_tracks = limit.is_some();
         let recording_count = if limit.is_some() {
             let (stream_res, db_res) = tokio::join!(
                 stream_remote_tar_xz_lines(
@@ -1556,7 +1545,7 @@ async fn run_sync(
                     limit,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_recordings_from_rx(pool, rx, Some(&progress))
+                ingest_mb_recordings_from_rx(pool, rx, insert_release_tracks, Some(&progress))
             );
             stream_res?;
             db_res?
@@ -1572,7 +1561,7 @@ async fn run_sync(
                     None,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_recordings_from_rx(pool, rx, Some(&progress))
+                ingest_mb_recordings_from_rx(pool, rx, insert_release_tracks, Some(&progress))
             );
             stream_res?;
             let count = db_res?;
@@ -1584,6 +1573,53 @@ async fn run_sync(
         info!(
             count = recording_count,
             "Synced standalone MusicBrainz recordings"
+        );
+    }
+
+    // Stage 4: releases & tracklists (links only on full sync; tracks already written by recording stage)
+    if stage_already_synced(pool, "musicbrainz:release", &latest, force, limit).await? {
+        info!(version = %latest, "MusicBrainz releases already synced for this version; skipping");
+        progress.finish_stage(release_len, 0);
+    } else {
+        let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+        let release_tracks_only = limit.is_none();
+        let release_tracks_count = if limit.is_some() {
+            let (stream_res, db_res) = tokio::join!(
+                stream_remote_tar_xz_lines(
+                    &client,
+                    &release_url,
+                    "mbdump/release",
+                    tx,
+                    limit,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_releases_from_rx(pool, rx, release_tracks_only, Some(&progress))
+            );
+            stream_res?;
+            db_res?
+        } else {
+            let archive_path = version_cache_dir.join("release.tar.xz");
+            download_file_with_resume(&client, &release_url, &archive_path, release_len).await?;
+            let (stream_res, db_res) = tokio::join!(
+                stream_local_tar_xz_lines(
+                    archive_path.clone(),
+                    "mbdump/release",
+                    tx,
+                    None,
+                    Some(Arc::clone(&progress)),
+                ),
+                ingest_mb_releases_from_rx(pool, rx, release_tracks_only, Some(&progress))
+            );
+            stream_res?;
+            let count = db_res?;
+            set_ingest_version(pool, "musicbrainz:release", &latest).await?;
+            cleanup_archive_if_needed(&archive_path, keep_archives).await;
+            count
+        };
+        progress.finish_stage(release_len, release_tracks_count);
+        info!(
+            tracks = release_tracks_count,
+            "Synced MusicBrainz releases & tracklists"
         );
     }
 
@@ -1623,7 +1659,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let database_url = std::env::var("DATABASE_URL")
         .context("DATABASE_URL is not set (copy .env.example to .env or export DATABASE_URL)")?;
-    let pool = soundex_db::connect(&database_url).await?;
+    let pool = soundex_db::connect_for_ingest(&database_url).await?;
     soundex_db::migrate(&pool).await?;
 
     match cli.command {
@@ -1700,24 +1736,18 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 warn!(?dump_dir, "No MusicBrainz release-group dump found");
             }
-            if let Some(path) = release_path {
-                let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
-                let (s, d) = tokio::join!(
-                    stream_local_file_lines(&path, tx, limit, Some(&progress)),
-                    ingest_mb_releases_from_rx(&pool, rx, Some(&progress))
-                );
-                s?;
-                let count = d?;
-                progress.finish_stage(release_len, count);
-                info!(tracks = count, ?path, "Ingested MusicBrainz releases");
-            } else {
-                warn!(?dump_dir, "No MusicBrainz release dump found");
-            }
+            let has_release_dump = release_path.is_some();
+            let has_recording_dump = recording_path.is_some();
             if let Some(path) = recording_path {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
                     stream_local_file_lines(&path, tx, limit, Some(&progress)),
-                    ingest_mb_recordings_from_rx(&pool, rx, Some(&progress))
+                    ingest_mb_recordings_from_rx(
+                        &pool,
+                        rx,
+                        !has_release_dump || limit.is_some(),
+                        Some(&progress),
+                    )
                 );
                 s?;
                 let count = d?;
@@ -1725,6 +1755,24 @@ async fn main() -> anyhow::Result<()> {
                 info!(count, ?path, "Ingested MusicBrainz recordings");
             } else {
                 warn!(?dump_dir, "No MusicBrainz recording dump found");
+            }
+            if let Some(path) = release_path {
+                let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+                let (s, d) = tokio::join!(
+                    stream_local_file_lines(&path, tx, limit, Some(&progress)),
+                    ingest_mb_releases_from_rx(
+                        &pool,
+                        rx,
+                        has_recording_dump && limit.is_none(),
+                        Some(&progress),
+                    )
+                );
+                s?;
+                let count = d?;
+                progress.finish_stage(release_len, count);
+                info!(tracks = count, ?path, "Ingested MusicBrainz releases");
+            } else {
+                warn!(?dump_dir, "No MusicBrainz release dump found");
             }
             info!(
                 phase = "pgsql",

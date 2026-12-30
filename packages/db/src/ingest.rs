@@ -104,12 +104,26 @@ async fn upsert_artists_with_origin(
         .collect();
 
     sqlx::query(
-        "INSERT INTO artists (id, name, sort_name, country, tags, origin, status)
-         SELECT u.id, u.name, u.sort_name, u.country,
-                ARRAY(SELECT jsonb_array_elements_text(u.tags)),
-                $6, 'verified'
-         FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::jsonb[])
-              AS u(id, name, sort_name, country, tags)
+        "WITH incoming AS (
+             SELECT u.id, u.name, u.sort_name, u.country,
+                    ARRAY(SELECT jsonb_array_elements_text(u.tags)) AS tags
+             FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::jsonb[])
+                  AS u(id, name, sort_name, country, tags)
+         )
+         INSERT INTO artists (id, name, sort_name, country, tags, origin, status)
+         SELECT i.id, i.name, i.sort_name, i.country, i.tags, $6, 'verified'
+         FROM incoming i
+         LEFT JOIN artists a ON a.id = i.id
+         WHERE a.id IS NULL
+            OR (
+              a.origin = $6
+              AND (
+                a.name IS DISTINCT FROM i.name
+                OR a.sort_name IS DISTINCT FROM i.sort_name
+                OR a.country IS DISTINCT FROM i.country
+                OR a.tags IS DISTINCT FROM i.tags
+              )
+            )
          ON CONFLICT (id) DO UPDATE SET
            name = EXCLUDED.name,
            sort_name = EXCLUDED.sort_name,
@@ -164,10 +178,28 @@ async fn upsert_releases_with_origin(
     let cover_urls: Vec<Option<&str>> = batch.iter().map(|r| r.cover_url.as_deref()).collect();
 
     sqlx::query(
-        "INSERT INTO releases (id, title, release_type, release_date, cover_url, origin, status)
-         SELECT u.id, u.title, u.release_type, u.release_date, u.cover_url, $6, 'verified'
-         FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[])
-              AS u(id, title, release_type, release_date, cover_url)
+        "WITH incoming AS (
+             SELECT u.id, u.title, u.release_type, u.release_date, u.cover_url
+             FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[])
+                  AS u(id, title, release_type, release_date, cover_url)
+         )
+         INSERT INTO releases (id, title, release_type, release_date, cover_url, origin, status)
+         SELECT i.id, i.title, i.release_type, i.release_date, i.cover_url, $6, 'verified'
+         FROM incoming i
+         LEFT JOIN releases r ON r.id = i.id
+         WHERE r.id IS NULL
+            OR (
+              r.origin = $6
+              AND (
+                r.title IS DISTINCT FROM i.title
+                OR r.release_type IS DISTINCT FROM i.release_type
+                OR r.release_date IS DISTINCT FROM i.release_date
+                OR (
+                  i.cover_url IS NOT NULL
+                  AND r.cover_url IS DISTINCT FROM i.cover_url
+                )
+              )
+            )
          ON CONFLICT (id) DO UPDATE SET
            title = EXCLUDED.title,
            release_type = EXCLUDED.release_type,
@@ -234,12 +266,32 @@ async fn upsert_tracks_with_origin(
         .collect();
 
     sqlx::query(
-        "INSERT INTO tracks (id, title, duration_ms, isrc, tags, origin, status)
-         SELECT u.id, u.title, u.duration_ms, u.isrc,
-                ARRAY(SELECT jsonb_array_elements_text(u.tags)),
-                $6, 'verified'
-         FROM UNNEST($1::uuid[], $2::text[], $3::integer[], $4::text[], $5::jsonb[])
-              AS u(id, title, duration_ms, isrc, tags)
+        "WITH incoming AS (
+             SELECT u.id, u.title, u.duration_ms, u.isrc,
+                    ARRAY(SELECT jsonb_array_elements_text(u.tags)) AS tags
+             FROM UNNEST($1::uuid[], $2::text[], $3::integer[], $4::text[], $5::jsonb[])
+                  AS u(id, title, duration_ms, isrc, tags)
+         )
+         INSERT INTO tracks (id, title, duration_ms, isrc, tags, origin, status)
+         SELECT i.id, i.title, i.duration_ms, i.isrc, i.tags, $6, 'verified'
+         FROM incoming i
+         LEFT JOIN tracks t ON t.id = i.id
+         WHERE t.id IS NULL
+            OR (
+              t.origin = $6
+              AND (
+                t.title IS DISTINCT FROM i.title
+                OR (
+                  i.duration_ms IS NOT NULL
+                  AND t.duration_ms IS DISTINCT FROM i.duration_ms
+                )
+                OR (
+                  i.isrc IS NOT NULL
+                  AND t.isrc IS DISTINCT FROM i.isrc
+                )
+                OR t.tags IS DISTINCT FROM i.tags
+              )
+            )
          ON CONFLICT (id) DO UPDATE SET
            title = EXCLUDED.title,
            duration_ms = COALESCE(EXCLUDED.duration_ms, tracks.duration_ms),
@@ -289,8 +341,16 @@ pub async fn upsert_track_artists(
          SELECT u.track_id, u.artist_id, u.role, u.position
          FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::integer[])
               AS u(track_id, artist_id, role, position)
-         WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.id = u.track_id)
-           AND EXISTS (SELECT 1 FROM artists a WHERE a.id = u.artist_id)
+         LEFT JOIN track_artists ta
+           ON ta.track_id = u.track_id AND ta.artist_id = u.artist_id AND ta.role = u.role
+         WHERE (
+             ta.track_id IS NULL
+             AND EXISTS (SELECT 1 FROM tracks t WHERE t.id = u.track_id)
+             AND EXISTS (SELECT 1 FROM artists a WHERE a.id = u.artist_id)
+         )
+         OR (
+             ta.position IS DISTINCT FROM u.position
+         )
          ON CONFLICT (track_id, artist_id, role) DO UPDATE SET
            position = EXCLUDED.position
          WHERE track_artists.position IS DISTINCT FROM EXCLUDED.position",
@@ -322,7 +382,13 @@ pub async fn upsert_release_tracks(
          SELECT u.release_id, u.track_id, u.disc_number, u.track_number
          FROM UNNEST($1::uuid[], $2::uuid[], $3::integer[], $4::integer[])
               AS u(release_id, track_id, disc_number, track_number)
-         WHERE EXISTS (SELECT 1 FROM releases r WHERE r.id = u.release_id)
+         LEFT JOIN release_tracks rt
+           ON rt.release_id = u.release_id
+          AND rt.track_id = u.track_id
+          AND rt.disc_number = u.disc_number
+          AND rt.track_number = u.track_number
+         WHERE rt.release_id IS NULL
+           AND EXISTS (SELECT 1 FROM releases r WHERE r.id = u.release_id)
            AND EXISTS (SELECT 1 FROM tracks t WHERE t.id = u.track_id)
          ON CONFLICT (release_id, track_id, disc_number, track_number) DO NOTHING",
     )
@@ -368,13 +434,31 @@ async fn upsert_external_refs_with_origin(
     let ref_kinds: Vec<&str> = batch.iter().map(|x| x.ref_kind.as_str()).collect();
 
     sqlx::query(
-        "INSERT INTO external_refs (id, artist_id, release_id, track_id, platform, external_id, url, ref_kind, origin, status)
-         SELECT u.id, u.artist_id, u.release_id, u.track_id, u.platform, u.external_id, u.url, u.ref_kind, $9, 'verified'
-         FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[])
-              AS u(id, artist_id, release_id, track_id, platform, external_id, url, ref_kind)
-         WHERE (u.artist_id IS NULL OR EXISTS (SELECT 1 FROM artists a WHERE a.id = u.artist_id))
-           AND (u.release_id IS NULL OR EXISTS (SELECT 1 FROM releases r WHERE r.id = u.release_id))
-           AND (u.track_id IS NULL OR EXISTS (SELECT 1 FROM tracks t WHERE t.id = u.track_id))
+        "WITH incoming AS (
+             SELECT u.id, u.artist_id, u.release_id, u.track_id, u.platform, u.external_id, u.url, u.ref_kind
+             FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[])
+                  AS u(id, artist_id, release_id, track_id, platform, external_id, url, ref_kind)
+         ),
+         to_write AS (
+             SELECT i.*
+             FROM incoming i
+             LEFT JOIN external_refs e
+               ON e.platform = i.platform AND e.external_id = i.external_id
+             WHERE (
+                 e.id IS NULL
+                 AND (i.artist_id IS NULL OR EXISTS (SELECT 1 FROM artists a WHERE a.id = i.artist_id))
+                 AND (i.release_id IS NULL OR EXISTS (SELECT 1 FROM releases r WHERE r.id = i.release_id))
+                 AND (i.track_id IS NULL OR EXISTS (SELECT 1 FROM tracks t WHERE t.id = i.track_id))
+             )
+             OR (
+                 e.origin = $9
+                 AND i.url IS NOT NULL
+                 AND e.url IS DISTINCT FROM i.url
+             )
+         )
+         INSERT INTO external_refs (id, artist_id, release_id, track_id, platform, external_id, url, ref_kind, origin, status)
+         SELECT id, artist_id, release_id, track_id, platform, external_id, url, ref_kind, $9, 'verified'
+         FROM to_write
          ON CONFLICT (platform, external_id) DO UPDATE SET
            url = COALESCE(EXCLUDED.url, external_refs.url),
            updated_at = NOW()
