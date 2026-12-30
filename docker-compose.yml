@@ -74,10 +74,11 @@ services:
       SOUNDEX_INGEST_CACHE_DIR: /data/cache/musicbrainz
       SOUNDEX_API_RELOAD_URL: http://api:8080/internal/reload-index
       SOUNDEX_INTERNAL_TOKEN: ${SOUNDEX_INTERNAL_TOKEN:-}
+      METABRAINZ_ACCESS_TOKEN: ${METABRAINZ_ACCESS_TOKEN:-}
       RUST_LOG: info,soundex_ingest=info
     volumes:
       - soundex_data:/data
-    command: ["sh", "-c", "while true; do soundex-ingest sync || true; sleep 86400; done"]
+    command: ["sh", "-c", "while true; do soundex-ingest sync || true; if [ -n \"${METABRAINZ_ACCESS_TOKEN:-}\" ]; then sleep 3600; else sleep 86400; fi; done"]
 
 volumes:
   soundex_pgdata:

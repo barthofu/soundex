@@ -15,9 +15,9 @@ use soundex_core::normalize::{normalize_text, parse_platform_ref};
 use soundex_db::ingest::{
     IngestArtist, IngestExternalRef, IngestFingerprint, IngestRelease, IngestReleaseTrack,
     IngestTrack, IngestTrackArtist, count_index_documents, fetch_index_documents_after,
-    get_ingest_version, set_ingest_version, update_popularity_scores, upsert_acoustid_fingerprints,
-    upsert_mb_artists, upsert_mb_external_refs, upsert_mb_releases, upsert_mb_tracks,
-    upsert_release_tracks, upsert_track_artists,
+    fetch_index_documents_by_ids, get_ingest_version, set_ingest_version, update_popularity_scores,
+    upsert_acoustid_fingerprints, upsert_mb_artists, upsert_mb_external_refs, upsert_mb_releases,
+    upsert_mb_tracks, upsert_release_tracks, upsert_track_artists,
 };
 use soundex_search::{SearchEngine, SearchHit};
 use tar::Archive;
@@ -32,6 +32,9 @@ use xz2::read::XzDecoder;
 
 const BATCH_SIZE: usize = 4000;
 const DEFAULT_MB_BASE_URL: &str = "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps";
+const DEFAULT_MB_API_BASE_URL: &str = "https://metabrainz.org/api/musicbrainz";
+const MB_REPLICATION_SEQ_KEY: &str = "musicbrainz_replication_seq";
+const MAX_INCREMENTAL_LAG_PACKETS: u64 = 720;
 const MB_STATS_BASE_URL: &str = "https://musicbrainz.org/statistics/dataset";
 const DEFAULT_CACHE_DIR: &str = "./data/cache/musicbrainz";
 const PROGRESS_LOG_INTERVAL_MS: u64 = 5000;
@@ -442,6 +445,10 @@ enum Command {
     Sync {
         #[arg(long, env = "MUSICBRAINZ_DUMP_BASE_URL", default_value = DEFAULT_MB_BASE_URL)]
         mb_base_url: String,
+        #[arg(long, env = "METABRAINZ_API_BASE_URL", default_value = DEFAULT_MB_API_BASE_URL)]
+        mb_api_base_url: String,
+        #[arg(long, env = "METABRAINZ_ACCESS_TOKEN")]
+        mb_token: Option<String>,
         #[arg(long, env = "SOUNDEX_INDEX_DIR", default_value = "./data/tantivy")]
         index_dir: PathBuf,
         #[arg(long, env = "SOUNDEX_INGEST_CACHE_DIR", default_value = DEFAULT_CACHE_DIR)]
@@ -456,6 +463,25 @@ enum Command {
         /// Optional max records per dump file for fast test runs (also via SOUNDEX_INGEST_LIMIT)
         #[arg(long, env = "SOUNDEX_INGEST_LIMIT")]
         limit: Option<usize>,
+    },
+    /// Sync hourly incremental MusicBrainz JSON dumps via the Live Data Feed
+    SyncIncremental {
+        #[arg(long, env = "METABRAINZ_API_BASE_URL", default_value = DEFAULT_MB_API_BASE_URL)]
+        mb_api_base_url: String,
+        #[arg(long, env = "METABRAINZ_ACCESS_TOKEN")]
+        mb_token: String,
+        #[arg(long, env = "SOUNDEX_INDEX_DIR", default_value = "./data/tantivy")]
+        index_dir: PathBuf,
+        #[arg(long, env = "SOUNDEX_INGEST_CACHE_DIR", default_value = DEFAULT_CACHE_DIR)]
+        cache_dir: PathBuf,
+        #[arg(long, env = "SOUNDEX_API_RELOAD_URL")]
+        api_reload_url: Option<String>,
+        /// Optional starting replication packet override (ingests start_seq + 1 ..= latest)
+        #[arg(long)]
+        start_seq: Option<u64>,
+        /// Optional maximum number of packets to process in this run
+        #[arg(long)]
+        max_packets: Option<u64>,
     },
     /// Ingest local MusicBrainz JSONL dumps (artist, release-group, release, recording)
     Musicbrainz {
@@ -668,6 +694,7 @@ async fn ingest_mb_artists_from_rx(
     pool: &soundex_db::PgPool,
     mut rx: mpsc::Receiver<String>,
     progress: Option<&PgsqlProgress>,
+    mut changed_ids: Option<&mut HashSet<Uuid>>,
 ) -> anyhow::Result<usize> {
     let mut artists = Vec::with_capacity(BATCH_SIZE);
     let mut refs = Vec::with_capacity(BATCH_SIZE * 2);
@@ -680,6 +707,9 @@ async fn ingest_mb_artists_from_rx(
         let Ok(parsed) = serde_json::from_str::<MbArtist>(&line) else {
             continue;
         };
+        if let Some(ids) = changed_ids.as_deref_mut() {
+            ids.insert(parsed.id);
+        }
         refs.push(IngestExternalRef {
             id: Uuid::now_v7(),
             artist_id: Some(parsed.id),
@@ -725,6 +755,7 @@ async fn ingest_mb_release_groups_from_rx(
     pool: &soundex_db::PgPool,
     mut rx: mpsc::Receiver<String>,
     progress: Option<&PgsqlProgress>,
+    mut changed_ids: Option<&mut HashSet<Uuid>>,
 ) -> anyhow::Result<usize> {
     let mut releases = Vec::with_capacity(BATCH_SIZE);
     let mut refs = Vec::with_capacity(BATCH_SIZE * 2);
@@ -737,6 +768,9 @@ async fn ingest_mb_release_groups_from_rx(
         let Ok(parsed) = serde_json::from_str::<MbReleaseGroup>(&line) else {
             continue;
         };
+        if let Some(ids) = changed_ids.as_deref_mut() {
+            ids.insert(parsed.id);
+        }
         refs.push(IngestExternalRef {
             id: Uuid::now_v7(),
             artist_id: None,
@@ -789,6 +823,7 @@ async fn ingest_mb_recordings_from_rx(
     mut rx: mpsc::Receiver<String>,
     insert_release_tracks: bool,
     progress: Option<&PgsqlProgress>,
+    mut changed_ids: Option<&mut HashSet<Uuid>>,
 ) -> anyhow::Result<usize> {
     let mut tracks = Vec::with_capacity(BATCH_SIZE);
     let mut track_artists = Vec::with_capacity(BATCH_SIZE * 2);
@@ -807,6 +842,9 @@ async fn ingest_mb_recordings_from_rx(
         let Ok(parsed) = serde_json::from_str::<MbRecording>(&line) else {
             continue;
         };
+        if let Some(ids) = changed_ids.as_deref_mut() {
+            ids.insert(parsed.id);
+        }
         refs.push(IngestExternalRef {
             id: Uuid::now_v7(),
             artist_id: None,
@@ -923,6 +961,8 @@ async fn ingest_mb_releases_from_rx(
     mut rx: mpsc::Receiver<String>,
     release_tracks_only: bool,
     progress: Option<&PgsqlProgress>,
+    mut changed_releases: Option<&mut HashSet<Uuid>>,
+    mut changed_tracks: Option<&mut HashSet<Uuid>>,
 ) -> anyhow::Result<usize> {
     let mut tracks = Vec::with_capacity(if release_tracks_only { 0 } else { BATCH_SIZE });
     let mut track_artists = Vec::with_capacity(if release_tracks_only {
@@ -945,6 +985,9 @@ async fn ingest_mb_releases_from_rx(
         releases_seen += 1;
         let rg_id = parsed.release_group.as_ref().map(|rg| rg.id);
         if let Some(release_id) = rg_id {
+            if let Some(ids) = changed_releases.as_deref_mut() {
+                ids.insert(release_id);
+            }
             collect_url_refs(&parsed.relations, None, Some(release_id), None, &mut refs);
         }
 
@@ -965,6 +1008,9 @@ async fn ingest_mb_releases_from_rx(
                 }
                 if release_tracks_only {
                     continue;
+                }
+                if let Some(ids) = changed_tracks.as_deref_mut() {
+                    ids.insert(rec.id);
                 }
                 refs.push(IngestExternalRef {
                     id: Uuid::now_v7(),
@@ -1313,20 +1359,139 @@ async fn download_file_with_resume(
     }
 }
 
+fn parse_replication_packet_number(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return Some(n);
+    }
+    let stripped = trimmed
+        .strip_prefix("replication-")
+        .unwrap_or(trimmed)
+        .strip_suffix(".tar.bz2")
+        .or_else(|| {
+            trimmed
+                .strip_prefix("replication-")?
+                .strip_suffix(".tar.xz")
+        })
+        .unwrap_or(trimmed);
+    stripped.trim().parse::<u64>().ok()
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplicationInfoResponse {
+    last_packet: String,
+}
+
+async fn fetch_latest_replication_packet(
+    client: &reqwest::Client,
+    api_base_url: &str,
+    token: &str,
+) -> anyhow::Result<u64> {
+    let base = api_base_url.trim_end_matches('/');
+    let url = format!("{base}/replication-info?token={token}");
+    let info: ReplicationInfoResponse = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_replication_packet_number(&info.last_packet).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Could not parse packet number from replication-info: {:?}",
+            info.last_packet
+        )
+    })
+}
+
+async fn download_incremental_archive(
+    client: &reqwest::Client,
+    url: &str,
+    dest_path: &Path,
+) -> anyhow::Result<bool> {
+    if let Some(parent) = dest_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut attempts = 0u32;
+    loop {
+        let resp = match client.get(url).send().await {
+            Ok(r) => r,
+            Err(err) => {
+                attempts += 1;
+                if attempts > 5 {
+                    return Err(err).context("Failed to fetch incremental MusicBrainz archive");
+                }
+                let backoff = Duration::from_secs(2u64.saturating_pow(attempts.min(5)));
+                warn!(attempt = attempts, retry_in_secs = backoff.as_secs(), error = %err, "Incremental download error; retrying");
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow::anyhow!(
+                "HTTP {} while fetching incremental archive",
+                resp.status()
+            ));
+        }
+        let mut file = File::create(dest_path).await?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            file.write_all(&chunk?).await?;
+        }
+        file.flush().await?;
+        return Ok(true);
+    }
+}
+
+fn derive_index_docs_url(reload_url: &str) -> String {
+    let trimmed = reload_url.trim_end_matches('/');
+    if let Some(base) = trimmed.strip_suffix("/reload-index") {
+        format!("{base}/index-docs")
+    } else {
+        format!("{trimmed}/internal/index-docs")
+    }
+}
+
+async fn push_index_docs(client: &reqwest::Client, url: &str, docs: &[SearchHit]) -> bool {
+    if docs.is_empty() {
+        return true;
+    }
+    let mut req = client.post(url).json(&serde_json::json!({ "docs": docs }));
+    if let Ok(token) = std::env::var("SOUNDEX_INTERNAL_TOKEN")
+        && !token.is_empty()
+    {
+        req = req.header("x-internal-token", token);
+    }
+    match req.send().await {
+        Ok(res) if res.status().is_success() => true,
+        Ok(res) => {
+            warn!(url, status = %res.status(), "API incremental index-docs returned non-success");
+            false
+        }
+        Err(err) => {
+            warn!(url, error = %err, "Could not reach soundex-api for incremental index-docs");
+            false
+        }
+    }
+}
+
 async fn stream_local_tar_xz_lines(
     path: PathBuf,
     entry_suffix: &'static str,
     tx: mpsc::Sender<String>,
     limit: Option<usize>,
     progress: Option<Arc<PgsqlProgress>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<u64>> {
     info!(
         path = ?path,
         entry_suffix,
         ?limit,
         "Ingesting local MusicBrainz archive"
     );
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    let seq = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<u64>> {
         let file = std::fs::File::open(&path)?;
         let counting = CountingReader {
             inner: file,
@@ -1335,9 +1500,18 @@ async fn stream_local_tar_xz_lines(
         let buffered = StdBufReader::with_capacity(256 * 1024, counting);
         let decoder = XzDecoder::new(buffered);
         let mut archive = Archive::new(decoder);
+        let mut replication_seq = None;
         for entry in archive.entries()? {
-            let entry = entry?;
+            let mut entry = entry?;
             let entry_path = entry.path()?.to_string_lossy().to_string();
+            if entry_path == "REPLICATION_SEQUENCE" || entry_path.ends_with("/REPLICATION_SEQUENCE")
+            {
+                let mut text = String::new();
+                if entry.read_to_string(&mut text).is_ok() {
+                    replication_seq = parse_replication_packet_number(&text);
+                }
+                continue;
+            }
             if entry_path == entry_suffix || entry_path.ends_with(&format!("/{entry_suffix}")) {
                 let reader = StdBufReader::with_capacity(256 * 1024, entry);
                 for (sent, line) in reader.lines().enumerate() {
@@ -1353,11 +1527,11 @@ async fn stream_local_tar_xz_lines(
                 break;
             }
         }
-        Ok(())
+        Ok(replication_seq)
     })
     .await??;
 
-    Ok(())
+    Ok(seq)
 }
 
 async fn stream_remote_tar_xz_lines(
@@ -1635,9 +1809,243 @@ async fn cleanup_archive_if_needed(path: &Path, keep_archives: bool) {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_sync_incremental(
+    pool: &soundex_db::PgPool,
+    mb_api_base_url: &str,
+    mb_token: &str,
+    index_dir: &Path,
+    cache_dir: &Path,
+    api_reload_url: Option<&str>,
+    start_seq: Option<u64>,
+    max_packets: Option<u64>,
+) -> anyhow::Result<u64> {
+    let client = reqwest::Client::builder()
+        .user_agent("soundex-ingest/0.1.0")
+        .tcp_keepalive(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(120))
+        .build()?;
+
+    let current_seq = match start_seq {
+        Some(seq) => seq,
+        None => get_ingest_version(pool, MB_REPLICATION_SEQ_KEY)
+            .await?
+            .as_deref()
+            .and_then(parse_replication_packet_number)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No {MB_REPLICATION_SEQ_KEY} found in ingest_state; run full `soundex-ingest sync` first or pass --start-seq"
+                )
+            })?,
+    };
+
+    let last_packet = fetch_latest_replication_packet(&client, mb_api_base_url, mb_token).await?;
+    if last_packet <= current_seq {
+        info!(
+            current_seq,
+            last_packet, "MusicBrainz incremental feed already up-to-date"
+        );
+        return Ok(0);
+    }
+
+    let lag = last_packet - current_seq;
+    if start_seq.is_none() && max_packets.is_none() && lag > MAX_INCREMENTAL_LAG_PACKETS {
+        return Err(anyhow::anyhow!(
+            "Incremental lag too large ({lag} packets > {MAX_INCREMENTAL_LAG_PACKETS}); full sync required"
+        ));
+    }
+
+    let target_packet = match max_packets {
+        Some(max) => (current_seq + max).min(last_packet),
+        None => last_packet,
+    };
+    let api_base = mb_api_base_url.trim_end_matches('/');
+    let inc_cache_dir = cache_dir.join("incremental");
+
+    info!(
+        current_seq,
+        last_packet, target_packet, lag, "Starting incremental MusicBrainz sync"
+    );
+
+    let mut changed_artists = HashSet::new();
+    let mut changed_releases = HashSet::new();
+    let mut changed_tracks = HashSet::new();
+    let mut packets_applied = 0u64;
+
+    for packet in (current_seq + 1)..=target_packet {
+        let mut downloaded: Vec<(&'static str, PathBuf)> = Vec::new();
+        for entity in ["artist", "release-group", "recording", "release"] {
+            let url = format!(
+                "{api_base}/json-dumps/json-dump-{packet}/{entity}.tar.xz?token={mb_token}"
+            );
+            let path = inc_cache_dir.join(format!("json-dump-{packet}-{entity}.tar.xz"));
+            if download_incremental_archive(&client, &url, &path).await? {
+                downloaded.push((entity, path));
+            }
+        }
+
+        if downloaded.is_empty() {
+            // MetaBrainz incremental JSON dumps typically lag 1-2h behind replication-info.
+            info!(
+                packet,
+                last_packet,
+                "Incremental JSON dump packet not yet available (all entities 404); stopping catch-up"
+            );
+            break;
+        }
+
+        let mut artists_n = 0usize;
+        let mut rgs_n = 0usize;
+        let mut recs_n = 0usize;
+        let mut rels_n = 0usize;
+
+        for (entity, path) in downloaded {
+            let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
+            match entity {
+                "artist" => {
+                    let (s, d) = tokio::join!(
+                        stream_local_tar_xz_lines(path.clone(), "mbdump/artist", tx, None, None),
+                        ingest_mb_artists_from_rx(pool, rx, None, Some(&mut changed_artists))
+                    );
+                    s?;
+                    artists_n = d?;
+                }
+                "release-group" => {
+                    let (s, d) = tokio::join!(
+                        stream_local_tar_xz_lines(
+                            path.clone(),
+                            "mbdump/release-group",
+                            tx,
+                            None,
+                            None
+                        ),
+                        ingest_mb_release_groups_from_rx(
+                            pool,
+                            rx,
+                            None,
+                            Some(&mut changed_releases)
+                        )
+                    );
+                    s?;
+                    rgs_n = d?;
+                }
+                "recording" => {
+                    let (s, d) = tokio::join!(
+                        stream_local_tar_xz_lines(path.clone(), "mbdump/recording", tx, None, None),
+                        ingest_mb_recordings_from_rx(
+                            pool,
+                            rx,
+                            false,
+                            None,
+                            Some(&mut changed_tracks)
+                        )
+                    );
+                    s?;
+                    recs_n = d?;
+                }
+                "release" => {
+                    let (s, d) = tokio::join!(
+                        stream_local_tar_xz_lines(path.clone(), "mbdump/release", tx, None, None),
+                        ingest_mb_releases_from_rx(
+                            pool,
+                            rx,
+                            false,
+                            None,
+                            Some(&mut changed_releases),
+                            Some(&mut changed_tracks),
+                        )
+                    );
+                    s?;
+                    rels_n = d?;
+                }
+                _ => {}
+            }
+            cleanup_archive_if_needed(&path, false).await;
+        }
+
+        set_ingest_version(pool, MB_REPLICATION_SEQ_KEY, &packet.to_string()).await?;
+        packets_applied += 1;
+        info!(
+            packet,
+            artists = artists_n,
+            release_groups = rgs_n,
+            recordings = recs_n,
+            release_tracks = rels_n,
+            "Applied incremental MusicBrainz packet"
+        );
+    }
+
+    let _ = tokio::fs::remove_dir(&inc_cache_dir).await;
+
+    let total_changed = changed_artists.len() + changed_releases.len() + changed_tracks.len();
+    if total_changed > 0 {
+        let mut hits = Vec::with_capacity(total_changed);
+        for (entity_type, set) in [
+            ("artist", &changed_artists),
+            ("album", &changed_releases),
+            ("track", &changed_tracks),
+        ] {
+            let ids: Vec<Uuid> = set.iter().copied().collect();
+            for chunk in ids.chunks(2000) {
+                let rows = fetch_index_documents_by_ids(pool, entity_type, chunk).await?;
+                for row in rows {
+                    hits.push(SearchHit {
+                        id: row.id.to_string(),
+                        entity_type: row.entity_type,
+                        title: row.title,
+                        artist: row.artist,
+                        album: row.album,
+                        isrc: row.isrc,
+                        popularity: row.popularity,
+                        score: 0.0,
+                    });
+                }
+            }
+        }
+
+        if let Some(reload_url) = api_reload_url {
+            let index_docs_url = derive_index_docs_url(reload_url);
+            let mut ok = true;
+            for chunk in hits.chunks(1000) {
+                if !push_index_docs(&client, &index_docs_url, chunk).await {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                info!(
+                    indexed = hits.len(),
+                    url = %index_docs_url,
+                    "Pushed incremental Tantivy updates to soundex-api"
+                );
+            } else {
+                warn!("Falling back to full Tantivy rebuild after API push failure");
+                let indexed = rebuild_tantivy_index(pool, index_dir).await?;
+                info!(indexed, ?index_dir, "Rebuilt Tantivy search index");
+                notify_api_reload(&client, reload_url).await;
+            }
+        } else {
+            let indexed = rebuild_tantivy_index(pool, index_dir).await?;
+            info!(indexed, ?index_dir, "Rebuilt Tantivy search index");
+        }
+    }
+
+    info!(
+        packets_applied,
+        changed_artists = changed_artists.len(),
+        changed_releases = changed_releases.len(),
+        changed_tracks = changed_tracks.len(),
+        "Incremental MusicBrainz sync finished"
+    );
+    Ok(packets_applied)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_sync(
     pool: &soundex_db::PgPool,
     mb_base_url: &str,
+    mb_api_base_url: &str,
+    mb_token: Option<&str>,
     index_dir: &Path,
     cache_dir: &Path,
     api_reload_url: Option<&str>,
@@ -1645,6 +2053,32 @@ async fn run_sync(
     keep_archives: bool,
     limit: Option<usize>,
 ) -> anyhow::Result<()> {
+    if !force
+        && limit.is_none()
+        && let Some(token) = mb_token.filter(|t| !t.trim().is_empty())
+        && get_ingest_version(pool, MB_REPLICATION_SEQ_KEY)
+            .await?
+            .is_some()
+    {
+        match run_sync_incremental(
+            pool,
+            mb_api_base_url,
+            token,
+            index_dir,
+            cache_dir,
+            api_reload_url,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                warn!(error = %err, "Incremental sync unavailable; falling back to full dump sync");
+            }
+        }
+    }
+
     let client = reqwest::Client::builder()
         .user_agent("soundex-ingest/0.1.0")
         .tcp_keepalive(Duration::from_secs(60))
@@ -1706,6 +2140,7 @@ async fn run_sync(
     let total_pgsql_bytes = artist_len + rg_len + release_len + recording_len;
     let progress = Arc::new(PgsqlProgress::new(total_pgsql_bytes, limit, 4, mb_stats));
     let version_cache_dir = cache_dir.join(&latest);
+    let mut detected_replication_seq: Option<u64> = None;
 
     // Stage 1: artists
     if stage_already_synced(pool, "musicbrainz:artist", &latest, force, limit).await? {
@@ -1724,7 +2159,7 @@ async fn run_sync(
                     limit,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_artists_from_rx(pool, rx, Some(&progress))
+                ingest_mb_artists_from_rx(pool, rx, Some(&progress), None)
             );
             stream_res?;
             db_res?
@@ -1740,9 +2175,11 @@ async fn run_sync(
                     None,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_artists_from_rx(pool, rx, Some(&progress))
+                ingest_mb_artists_from_rx(pool, rx, Some(&progress), None)
             );
-            stream_res?;
+            if let Some(seq) = stream_res? {
+                detected_replication_seq = detected_replication_seq.or(Some(seq));
+            }
             let count = db_res?;
             set_ingest_version(pool, "musicbrainz:artist", &latest).await?;
             cleanup_archive_if_needed(&archive_path, keep_archives).await;
@@ -1769,7 +2206,7 @@ async fn run_sync(
                     limit,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_release_groups_from_rx(pool, rx, Some(&progress))
+                ingest_mb_release_groups_from_rx(pool, rx, Some(&progress), None)
             );
             stream_res?;
             db_res?
@@ -1785,9 +2222,11 @@ async fn run_sync(
                     None,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_release_groups_from_rx(pool, rx, Some(&progress))
+                ingest_mb_release_groups_from_rx(pool, rx, Some(&progress), None)
             );
-            stream_res?;
+            if let Some(seq) = stream_res? {
+                detected_replication_seq = detected_replication_seq.or(Some(seq));
+            }
             let count = db_res?;
             set_ingest_version(pool, "musicbrainz:release-group", &latest).await?;
             cleanup_archive_if_needed(&archive_path, keep_archives).await;
@@ -1815,7 +2254,13 @@ async fn run_sync(
                     limit,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_recordings_from_rx(pool, rx, insert_release_tracks, Some(&progress))
+                ingest_mb_recordings_from_rx(
+                    pool,
+                    rx,
+                    insert_release_tracks,
+                    Some(&progress),
+                    None
+                )
             );
             stream_res?;
             db_res?
@@ -1832,9 +2277,17 @@ async fn run_sync(
                     None,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_recordings_from_rx(pool, rx, insert_release_tracks, Some(&progress))
+                ingest_mb_recordings_from_rx(
+                    pool,
+                    rx,
+                    insert_release_tracks,
+                    Some(&progress),
+                    None
+                )
             );
-            stream_res?;
+            if let Some(seq) = stream_res? {
+                detected_replication_seq = detected_replication_seq.or(Some(seq));
+            }
             let count = db_res?;
             set_ingest_version(pool, "musicbrainz:recording", &latest).await?;
             cleanup_archive_if_needed(&archive_path, keep_archives).await;
@@ -1865,7 +2318,14 @@ async fn run_sync(
                     limit,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_releases_from_rx(pool, rx, release_tracks_only, Some(&progress))
+                ingest_mb_releases_from_rx(
+                    pool,
+                    rx,
+                    release_tracks_only,
+                    Some(&progress),
+                    None,
+                    None,
+                )
             );
             stream_res?;
             db_res?
@@ -1881,9 +2341,18 @@ async fn run_sync(
                     None,
                     Some(Arc::clone(&progress)),
                 ),
-                ingest_mb_releases_from_rx(pool, rx, release_tracks_only, Some(&progress))
+                ingest_mb_releases_from_rx(
+                    pool,
+                    rx,
+                    release_tracks_only,
+                    Some(&progress),
+                    None,
+                    None,
+                )
             );
-            stream_res?;
+            if let Some(seq) = stream_res? {
+                detected_replication_seq = detected_replication_seq.or(Some(seq));
+            }
             let count = db_res?;
             set_ingest_version(pool, "musicbrainz:release", &latest).await?;
             cleanup_archive_if_needed(&archive_path, keep_archives).await;
@@ -1905,6 +2374,13 @@ async fn run_sync(
 
     if limit.is_none() {
         set_ingest_version(pool, "musicbrainz", &latest).await?;
+        if let Some(seq) = detected_replication_seq {
+            set_ingest_version(pool, MB_REPLICATION_SEQ_KEY, &seq.to_string()).await?;
+            info!(
+                replication_seq = seq,
+                "Saved MusicBrainz replication sequence"
+            );
+        }
         if !keep_archives {
             let _ = tokio::fs::remove_dir(&version_cache_dir).await;
         }
@@ -1938,6 +2414,8 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Sync {
             mb_base_url,
+            mb_api_base_url,
+            mb_token,
             index_dir,
             cache_dir,
             api_reload_url,
@@ -1948,12 +2426,35 @@ async fn main() -> anyhow::Result<()> {
             run_sync(
                 &pool,
                 &mb_base_url,
+                &mb_api_base_url,
+                mb_token.as_deref(),
                 &index_dir,
                 &cache_dir,
                 api_reload_url.as_deref(),
                 force,
                 keep_archives,
                 limit,
+            )
+            .await?;
+        }
+        Command::SyncIncremental {
+            mb_api_base_url,
+            mb_token,
+            index_dir,
+            cache_dir,
+            api_reload_url,
+            start_seq,
+            max_packets,
+        } => {
+            run_sync_incremental(
+                &pool,
+                &mb_api_base_url,
+                &mb_token,
+                &index_dir,
+                &cache_dir,
+                api_reload_url.as_deref(),
+                start_seq,
+                max_packets,
             )
             .await?;
         }
@@ -1989,7 +2490,7 @@ async fn main() -> anyhow::Result<()> {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
                     stream_local_file_lines(&path, tx, limit, Some(&progress)),
-                    ingest_mb_artists_from_rx(&pool, rx, Some(&progress))
+                    ingest_mb_artists_from_rx(&pool, rx, Some(&progress), None)
                 );
                 s?;
                 let count = d?;
@@ -2003,7 +2504,7 @@ async fn main() -> anyhow::Result<()> {
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
                     stream_local_file_lines(&path, tx, limit, Some(&progress)),
-                    ingest_mb_release_groups_from_rx(&pool, rx, Some(&progress))
+                    ingest_mb_release_groups_from_rx(&pool, rx, Some(&progress), None)
                 );
                 s?;
                 let count = d?;
@@ -2024,6 +2525,7 @@ async fn main() -> anyhow::Result<()> {
                         rx,
                         !has_release_dump || limit.is_some(),
                         Some(&progress),
+                        None,
                     )
                 );
                 s?;
@@ -2043,6 +2545,8 @@ async fn main() -> anyhow::Result<()> {
                         rx,
                         has_recording_dump && limit.is_none(),
                         Some(&progress),
+                        None,
+                        None,
                     )
                 );
                 s?;
@@ -2204,6 +2708,36 @@ mod tests {
         assert_eq!(
             format_progress_line("artists", 500, None, None, None, Some("50/s"), None, 10.0,),
             "[artists] 500 items · 50/s | elapsed 10s"
+        );
+    }
+
+    #[test]
+    fn parse_replication_packet_number_handles_api_and_file_formats() {
+        assert_eq!(
+            parse_replication_packet_number("replication-191624.tar.bz2"),
+            Some(191624)
+        );
+        assert_eq!(parse_replication_packet_number("191622\n"), Some(191622));
+        assert_eq!(
+            parse_replication_packet_number("replication-191622.tar.xz"),
+            Some(191622)
+        );
+        assert_eq!(parse_replication_packet_number("not-a-packet"), None);
+    }
+
+    #[test]
+    fn derive_index_docs_url_replaces_reload_suffix() {
+        assert_eq!(
+            derive_index_docs_url("http://api:8080/internal/reload-index"),
+            "http://api:8080/internal/index-docs"
+        );
+        assert_eq!(
+            derive_index_docs_url("http://api:8080/internal/reload-index/"),
+            "http://api:8080/internal/index-docs"
+        );
+        assert_eq!(
+            derive_index_docs_url("http://api:8080"),
+            "http://api:8080/internal/index-docs"
         );
     }
 }

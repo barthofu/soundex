@@ -199,6 +199,16 @@ struct ReloadIndexResponse {
     reloaded: bool,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+struct IndexDocsRequest {
+    docs: Vec<SearchHit>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct IndexDocsResponse {
+    indexed: usize,
+}
+
 fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ErrorResponse>) {
     (status, Json(ErrorResponse { error: msg.into() }))
 }
@@ -803,10 +813,7 @@ async fn vote_submission(
     Ok(Json(outcome))
 }
 
-async fn reload_index(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<ReloadIndexResponse>, (StatusCode, Json<ErrorResponse>)> {
+fn check_internal_token(headers: &HeaderMap) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     if let Ok(expected) = std::env::var("SOUNDEX_INTERNAL_TOKEN")
         && !expected.is_empty()
     {
@@ -818,12 +825,51 @@ async fn reload_index(
             return Err(api_err(StatusCode::UNAUTHORIZED, "Invalid internal token"));
         }
     }
+    Ok(())
+}
+
+async fn reload_index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ReloadIndexResponse>, (StatusCode, Json<ErrorResponse>)> {
+    check_internal_token(&headers)?;
     state
         .search
         .reload()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     info!("Reloaded Tantivy search index");
     Ok(Json(ReloadIndexResponse { reloaded: true }))
+}
+
+async fn index_docs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<IndexDocsRequest>,
+) -> Result<Json<IndexDocsResponse>, (StatusCode, Json<ErrorResponse>)> {
+    check_internal_token(&headers)?;
+    let count = body.docs.len();
+    if count == 0 {
+        return Ok(Json(IndexDocsResponse { indexed: 0 }));
+    }
+    let mut writer = state
+        .search
+        .writer(50_000_000)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    for doc in &body.docs {
+        state
+            .search
+            .index_hit(&writer, doc)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    writer
+        .commit()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .search
+        .reload()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    info!(indexed = count, "Indexed incremental Tantivy documents");
+    Ok(Json(IndexDocsResponse { indexed: count }))
 }
 
 #[tokio::main]
@@ -897,6 +943,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/v1/submissions/{id}/vote", post(vote_submission))
         .route("/internal/reload-index", post(reload_index))
+        .route("/internal/index-docs", post(index_docs))
         .merge(Scalar::with_url("/docs", ApiDoc::openapi()))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())

@@ -349,7 +349,8 @@ pub async fn upsert_track_artists(
              AND EXISTS (SELECT 1 FROM artists a WHERE a.id = u.artist_id)
          )
          OR (
-             ta.position IS DISTINCT FROM u.position
+             ta.track_id IS NOT NULL
+             AND ta.position IS DISTINCT FROM u.position
          )
          ON CONFLICT (track_id, artist_id, role) DO UPDATE SET
            position = EXCLUDED.position
@@ -698,6 +699,61 @@ pub async fn fetch_index_documents_after(
     sqlx::query_as::<_, IndexDocumentRow>(sql)
         .bind(after_id)
         .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn fetch_index_documents_by_ids(
+    pool: &PgPool,
+    entity_type: &str,
+    ids: &[Uuid],
+) -> Result<Vec<IndexDocumentRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = match entity_type {
+        "artist" => {
+            "SELECT a.id, 'artist' AS entity_type, a.name AS title,
+                    NULL::text AS artist, NULL::text AS album, NULL::text AS isrc,
+                    a.popularity_score AS popularity
+             FROM artists a
+             WHERE a.status = 'verified'
+               AND a.id = ANY($1)"
+        }
+        "album" => {
+            "SELECT r.id, 'album' AS entity_type, r.title,
+                    (SELECT ar.name FROM release_tracks rt
+                     JOIN track_artists ta ON ta.track_id = rt.track_id
+                     JOIN artists ar ON ar.id = ta.artist_id
+                     WHERE rt.release_id = r.id
+                     ORDER BY ta.position ASC LIMIT 1) AS artist,
+                    NULL::text AS album, NULL::text AS isrc,
+                    r.popularity_score AS popularity
+             FROM releases r
+             WHERE r.status = 'verified'
+               AND r.id = ANY($1)"
+        }
+        "track" => {
+            "SELECT t.id, 'track' AS entity_type, t.title,
+                    (SELECT string_agg(ar.name, ', ' ORDER BY ta.position ASC)
+                     FROM track_artists ta
+                     JOIN artists ar ON ar.id = ta.artist_id
+                     WHERE ta.track_id = t.id) AS artist,
+                    (SELECT rl.title FROM release_tracks rt
+                     JOIN releases rl ON rl.id = rt.release_id
+                     WHERE rt.track_id = t.id
+                     ORDER BY rl.popularity_score DESC LIMIT 1) AS album,
+                    t.isrc,
+                    t.popularity_score AS popularity
+             FROM tracks t
+             WHERE t.status = 'verified'
+               AND t.id = ANY($1)"
+        }
+        _ => return Ok(Vec::new()),
+    };
+
+    sqlx::query_as::<_, IndexDocumentRow>(sql)
+        .bind(ids)
         .fetch_all(pool)
         .await
 }
