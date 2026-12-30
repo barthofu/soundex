@@ -1,6 +1,6 @@
 mod discogs;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader as StdBufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,41 +25,128 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::io::{StreamReader, SyncIoBridge};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 use xz2::read::XzDecoder;
 
 const BATCH_SIZE: usize = 4000;
 const DEFAULT_MB_BASE_URL: &str = "https://data.metabrainz.org/pub/musicbrainz/data/json-dumps";
+const MB_STATS_BASE_URL: &str = "https://musicbrainz.org/statistics/dataset";
 const DEFAULT_CACHE_DIR: &str = "./data/cache/musicbrainz";
 const PROGRESS_LOG_INTERVAL_MS: u64 = 5000;
 const MAX_DOWNLOAD_RETRIES: u32 = 12;
 const MAX_RETRY_BACKOFF_SECS: u64 = 60;
 
+#[derive(Debug, Clone, Default)]
+struct MbStats {
+    artists: Option<u64>,
+    release_groups: Option<u64>,
+    recordings: Option<u64>,
+    releases: Option<u64>,
+}
+
+impl MbStats {
+    fn for_stage(&self, stage: &str) -> Option<u64> {
+        match stage {
+            "artists" => self.artists,
+            "release-groups" => self.release_groups,
+            "recordings" => self.recordings,
+            "releases" => self.releases,
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MbStatDataset {
+    data: HashMap<String, u64>,
+}
+
+fn latest_stat_value(dataset: &MbStatDataset) -> Option<u64> {
+    dataset
+        .data
+        .iter()
+        .max_by_key(|(date, _)| date.as_str())
+        .map(|(_, &value)| value)
+}
+
+async fn fetch_mb_stat(client: &reqwest::Client, name: &str) -> Option<u64> {
+    let url = format!("{MB_STATS_BASE_URL}/{name}");
+    let res = client
+        .get(&url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let dataset = res.json::<MbStatDataset>().await.ok()?;
+    latest_stat_value(&dataset)
+}
+
+async fn fetch_mb_stats(client: &reqwest::Client) -> MbStats {
+    let (artists, release_groups, recordings, releases) = tokio::join!(
+        fetch_mb_stat(client, "count.artist"),
+        fetch_mb_stat(client, "count.releasegroup"),
+        fetch_mb_stat(client, "count.recording"),
+        fetch_mb_stat(client, "count.release"),
+    );
+    MbStats {
+        artists,
+        release_groups,
+        recordings,
+        releases,
+    }
+}
+
 struct PgsqlProgress {
     started_at: Instant,
+    stage_started_ms: AtomicU64,
     total_bytes: u64,
+    skipped_bytes: AtomicU64,
     completed_bytes: AtomicU64,
     current_stage_bytes: AtomicU64,
     last_log_ms: AtomicU64,
     limit_per_stage: Option<usize>,
     total_stages: usize,
     completed_items: AtomicUsize,
+    stats: MbStats,
 }
 
 impl PgsqlProgress {
-    fn new(total_bytes: u64, limit_per_stage: Option<usize>, total_stages: usize) -> Self {
+    fn new(
+        total_bytes: u64,
+        limit_per_stage: Option<usize>,
+        total_stages: usize,
+        stats: MbStats,
+    ) -> Self {
         Self {
             started_at: Instant::now(),
+            stage_started_ms: AtomicU64::new(0),
             total_bytes,
+            skipped_bytes: AtomicU64::new(0),
             completed_bytes: AtomicU64::new(0),
             current_stage_bytes: AtomicU64::new(0),
             last_log_ms: AtomicU64::new(0),
             limit_per_stage,
             total_stages: total_stages.max(1),
             completed_items: AtomicUsize::new(0),
+            stats,
         }
+    }
+
+    fn start_stage(&self) {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.stage_started_ms.store(now_ms, Ordering::Relaxed);
+        self.current_stage_bytes.store(0, Ordering::Relaxed);
+    }
+
+    fn skip_stage(&self, stage_total_bytes: u64) {
+        self.skipped_bytes
+            .fetch_add(stage_total_bytes, Ordering::Relaxed);
+        self.current_stage_bytes.store(0, Ordering::Relaxed);
     }
 
     fn add_bytes(&self, n: u64) {
@@ -78,6 +165,50 @@ impl PgsqlProgress {
             .fetch_add(stage_items, Ordering::Relaxed);
     }
 
+    fn stage_target(&self, stage: &str) -> Option<u64> {
+        self.limit_per_stage
+            .map(|limit| limit as u64)
+            .or_else(|| self.stats.for_stage(stage))
+    }
+
+    fn stage_eta_fields(
+        &self,
+        stage: &str,
+        stage_items: usize,
+        elapsed_ms: u64,
+    ) -> (Option<String>, Option<String>, Option<u64>, Option<String>) {
+        let stage_started_ms = self.stage_started_ms.load(Ordering::Relaxed);
+        let stage_elapsed_secs = elapsed_ms.saturating_sub(stage_started_ms) as f64 / 1000.0;
+        let rate = if stage_elapsed_secs > 0.0 && stage_items > 0 {
+            Some(stage_items as f64 / stage_elapsed_secs)
+        } else {
+            None
+        };
+        let stage_total = self.stage_target(stage);
+        let (stage_pct, stage_eta) = match (stage_total, rate) {
+            (Some(total), Some(r)) if total > 0 => {
+                let done = stage_items as u64;
+                let pct = ((done as f64 / total as f64) * 100.0).min(100.0);
+                let eta = if done < total && r > 0.0 {
+                    format_eta((total - done) as f64 / r)
+                } else {
+                    "0s".to_string()
+                };
+                (Some(format!("{pct:.1}%")), Some(eta))
+            }
+            (Some(total), None) if total > 0 => (
+                Some(format!(
+                    "{:.1}%",
+                    ((stage_items as f64 / total as f64) * 100.0).min(100.0)
+                )),
+                Some("calculating".to_string()),
+            ),
+            _ => (None, None),
+        };
+        let stage_rate = rate.map(|r| format!("{r:.0}/s"));
+        (stage_pct, stage_eta, stage_total, stage_rate)
+    }
+
     fn maybe_log(&self, stage: &str, stage_items: usize) {
         let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
         let last = self.last_log_ms.load(Ordering::Relaxed);
@@ -94,6 +225,15 @@ impl PgsqlProgress {
 
         let elapsed_secs = elapsed_ms as f64 / 1000.0;
         let done_items = self.completed_items.load(Ordering::Relaxed) + stage_items;
+        let (stage_pct, stage_eta, stage_total, stage_rate) =
+            self.stage_eta_fields(stage, stage_items, elapsed_ms);
+
+        let stage_rate_display = stage_rate.as_deref().map(|r| {
+            r.strip_suffix("/s")
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|n| format!("{}/s", format_count(n)))
+                .unwrap_or_else(|| r.to_string())
+        });
 
         if let Some(limit) = self.limit_per_stage {
             let total = (limit * self.total_stages).max(1);
@@ -104,46 +244,151 @@ impl PgsqlProgress {
             } else {
                 "0s".to_string()
             };
+            let global_pct = format!("{pct:.1}%");
             info!(
+                "{}",
+                format_progress_line(
+                    stage,
+                    stage_items as u64,
+                    stage_total,
+                    stage_pct.as_deref(),
+                    stage_eta.as_deref(),
+                    stage_rate_display.as_deref(),
+                    Some((global_pct.as_str(), eta.as_str())),
+                    elapsed_secs,
+                )
+            );
+            debug!(
                 phase = "pgsql",
                 stage,
-                pgsql_pct = format!("{pct:.1}%"),
-                pgsql_eta = %eta,
+                stage_pct = stage_pct.as_deref().unwrap_or("n/a"),
+                stage_eta = stage_eta.as_deref().unwrap_or("n/a"),
+                stage_rate = stage_rate.as_deref().unwrap_or("n/a"),
                 stage_items,
+                stage_total = ?stage_total,
+                pgsql_pct = %global_pct,
+                pgsql_eta = %eta,
                 total_items = done_items,
                 "Ingestion progress"
             );
         } else if self.total_bytes > 0 {
-            let done = (self.completed_bytes.load(Ordering::Relaxed)
-                + self.current_stage_bytes.load(Ordering::Relaxed))
-            .min(self.total_bytes);
+            let skipped = self.skipped_bytes.load(Ordering::Relaxed);
+            let active_done = self.completed_bytes.load(Ordering::Relaxed)
+                + self.current_stage_bytes.load(Ordering::Relaxed);
+            let done = (skipped + active_done).min(self.total_bytes);
             let pct = (done as f64 / self.total_bytes as f64) * 100.0;
-            let eta = if done > 0 && done < self.total_bytes {
-                format_eta(elapsed_secs * (self.total_bytes - done) as f64 / done as f64)
-            } else if done >= self.total_bytes {
+            let remaining = self.total_bytes.saturating_sub(done);
+            let eta = if remaining == 0 {
                 "0s".to_string()
+            } else if active_done > 0 {
+                format_eta(elapsed_secs * remaining as f64 / active_done as f64)
             } else {
                 "calculating".to_string()
             };
+            let global_pct = format!("{pct:.1}%");
             info!(
+                "{}",
+                format_progress_line(
+                    stage,
+                    stage_items as u64,
+                    stage_total,
+                    stage_pct.as_deref(),
+                    stage_eta.as_deref(),
+                    stage_rate_display.as_deref(),
+                    Some((global_pct.as_str(), eta.as_str())),
+                    elapsed_secs,
+                )
+            );
+            debug!(
                 phase = "pgsql",
                 stage,
-                pgsql_pct = format!("{pct:.1}%"),
-                pgsql_eta = %eta,
+                stage_pct = stage_pct.as_deref().unwrap_or("n/a"),
+                stage_eta = stage_eta.as_deref().unwrap_or("n/a"),
+                stage_rate = stage_rate.as_deref().unwrap_or("n/a"),
                 stage_items,
+                stage_total = ?stage_total,
+                pgsql_pct = %global_pct,
+                pgsql_eta = %eta,
                 total_items = done_items,
                 "Ingestion progress"
             );
         } else {
             info!(
+                "{}",
+                format_progress_line(
+                    stage,
+                    stage_items as u64,
+                    stage_total,
+                    stage_pct.as_deref(),
+                    stage_eta.as_deref(),
+                    stage_rate_display.as_deref(),
+                    None,
+                    elapsed_secs,
+                )
+            );
+            debug!(
                 phase = "pgsql",
                 stage,
+                stage_pct = stage_pct.as_deref().unwrap_or("n/a"),
+                stage_eta = stage_eta.as_deref().unwrap_or("n/a"),
+                stage_rate = stage_rate.as_deref().unwrap_or("n/a"),
                 stage_items,
+                stage_total = ?stage_total,
                 total_items = done_items,
                 elapsed = %format_eta(elapsed_secs),
                 "Ingestion progress"
             );
         }
+    }
+}
+
+fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_progress_line(
+    stage: &str,
+    stage_items: u64,
+    stage_total: Option<u64>,
+    stage_pct: Option<&str>,
+    stage_eta: Option<&str>,
+    stage_rate: Option<&str>,
+    global: Option<(&str, &str)>,
+    elapsed_secs: f64,
+) -> String {
+    let mut parts = Vec::new();
+    match (stage_total, stage_pct) {
+        (Some(total), Some(pct)) => parts.push(format!(
+            "{pct} ({} / {})",
+            format_count(stage_items),
+            format_count(total)
+        )),
+        _ => parts.push(format!("{} items", format_count(stage_items))),
+    }
+    if let Some(rate) = stage_rate {
+        parts.push(rate.to_string());
+    }
+    if let Some(eta) = stage_eta {
+        parts.push(format!("ETA {eta}"));
+    }
+    let stage_part = parts.join(" · ");
+    match global {
+        Some((global_pct, global_eta)) => {
+            format!("[{stage}] {stage_part} | global {global_pct} · ETA {global_eta}")
+        }
+        None => format!(
+            "[{stage}] {stage_part} | elapsed {}",
+            format_eta(elapsed_secs)
+        ),
     }
 }
 
@@ -688,6 +933,7 @@ async fn ingest_mb_releases_from_rx(
     let mut release_tracks = Vec::with_capacity(BATCH_SIZE * 2);
     let mut refs = Vec::with_capacity(BATCH_SIZE * 2);
     let mut total = 0usize;
+    let mut releases_seen = 0usize;
 
     while let Some(line) = rx.recv().await {
         if line.trim().is_empty() {
@@ -696,6 +942,7 @@ async fn ingest_mb_releases_from_rx(
         let Ok(parsed) = serde_json::from_str::<MbRelease>(&line) else {
             continue;
         };
+        releases_seen += 1;
         let rg_id = parsed.release_group.as_ref().map(|rg| rg.id);
         if let Some(release_id) = rg_id {
             collect_url_refs(&parsed.relations, None, Some(release_id), None, &mut refs);
@@ -779,7 +1026,7 @@ async fn ingest_mb_releases_from_rx(
                 total += t.len();
             }
             if let Some(p) = progress {
-                p.maybe_log("releases", total);
+                p.maybe_log("releases", releases_seen);
             }
         }
     }
@@ -935,7 +1182,11 @@ async fn download_file_with_resume(
                 tokio::fs::rename(&part_path, dest_path).await?;
                 return Ok(downloaded);
             }
-            warn!(url, offset = downloaded, "Server returned 416; restarting download");
+            warn!(
+                url,
+                offset = downloaded,
+                "Server returned 416; restarting download"
+            );
             let _ = tokio::fs::remove_file(&part_path).await;
             continue;
         }
@@ -976,7 +1227,8 @@ async fn download_file_with_resume(
                         let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
                         let mb = downloaded as f64 / (1024.0 * 1024.0);
                         if expected_len > 0 {
-                            let pct = ((downloaded as f64 / expected_len as f64) * 100.0).min(100.0);
+                            let pct =
+                                ((downloaded as f64 / expected_len as f64) * 100.0).min(100.0);
                             let total_mb = expected_len as f64 / (1024.0 * 1024.0);
                             info!(
                                 phase = "download",
@@ -1438,17 +1690,31 @@ async fn run_sync(
         fetch_content_length(&client, &release_url),
         fetch_content_length(&client, &recording_url),
     );
+    let mb_stats = if limit.is_none() {
+        let stats = fetch_mb_stats(&client).await;
+        info!(
+            artists = ?stats.artists,
+            release_groups = ?stats.release_groups,
+            recordings = ?stats.recordings,
+            releases = ?stats.releases,
+            "Fetched MusicBrainz entity counts for progress ETA"
+        );
+        stats
+    } else {
+        MbStats::default()
+    };
     let total_pgsql_bytes = artist_len + rg_len + release_len + recording_len;
-    let progress = Arc::new(PgsqlProgress::new(total_pgsql_bytes, limit, 4));
+    let progress = Arc::new(PgsqlProgress::new(total_pgsql_bytes, limit, 4, mb_stats));
     let version_cache_dir = cache_dir.join(&latest);
 
     // Stage 1: artists
     if stage_already_synced(pool, "musicbrainz:artist", &latest, force, limit).await? {
         info!(version = %latest, "MusicBrainz artists already synced for this version; skipping");
-        progress.finish_stage(artist_len, 0);
+        progress.skip_stage(artist_len);
     } else {
         let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
         let artist_count = if limit.is_some() {
+            progress.start_stage();
             let (stream_res, db_res) = tokio::join!(
                 stream_remote_tar_xz_lines(
                     &client,
@@ -1465,6 +1731,7 @@ async fn run_sync(
         } else {
             let archive_path = version_cache_dir.join("artist.tar.xz");
             download_file_with_resume(&client, &artist_url, &archive_path, artist_len).await?;
+            progress.start_stage();
             let (stream_res, db_res) = tokio::join!(
                 stream_local_tar_xz_lines(
                     archive_path.clone(),
@@ -1488,10 +1755,11 @@ async fn run_sync(
     // Stage 2: release-groups
     if stage_already_synced(pool, "musicbrainz:release-group", &latest, force, limit).await? {
         info!(version = %latest, "MusicBrainz release-groups already synced for this version; skipping");
-        progress.finish_stage(rg_len, 0);
+        progress.skip_stage(rg_len);
     } else {
         let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
         let rg_count = if limit.is_some() {
+            progress.start_stage();
             let (stream_res, db_res) = tokio::join!(
                 stream_remote_tar_xz_lines(
                     &client,
@@ -1508,6 +1776,7 @@ async fn run_sync(
         } else {
             let archive_path = version_cache_dir.join("release-group.tar.xz");
             download_file_with_resume(&client, &rg_url, &archive_path, rg_len).await?;
+            progress.start_stage();
             let (stream_res, db_res) = tokio::join!(
                 stream_local_tar_xz_lines(
                     archive_path.clone(),
@@ -1531,11 +1800,12 @@ async fn run_sync(
     // Stage 3: standalone recordings (before releases so tracks/artists/refs are written once)
     if stage_already_synced(pool, "musicbrainz:recording", &latest, force, limit).await? {
         info!(version = %latest, "MusicBrainz recordings already synced for this version; skipping");
-        progress.finish_stage(recording_len, 0);
+        progress.skip_stage(recording_len);
     } else {
         let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
         let insert_release_tracks = limit.is_some();
         let recording_count = if limit.is_some() {
+            progress.start_stage();
             let (stream_res, db_res) = tokio::join!(
                 stream_remote_tar_xz_lines(
                     &client,
@@ -1553,6 +1823,7 @@ async fn run_sync(
             let archive_path = version_cache_dir.join("recording.tar.xz");
             download_file_with_resume(&client, &recording_url, &archive_path, recording_len)
                 .await?;
+            progress.start_stage();
             let (stream_res, db_res) = tokio::join!(
                 stream_local_tar_xz_lines(
                     archive_path.clone(),
@@ -1579,11 +1850,12 @@ async fn run_sync(
     // Stage 4: releases & tracklists (links only on full sync; tracks already written by recording stage)
     if stage_already_synced(pool, "musicbrainz:release", &latest, force, limit).await? {
         info!(version = %latest, "MusicBrainz releases already synced for this version; skipping");
-        progress.finish_stage(release_len, 0);
+        progress.skip_stage(release_len);
     } else {
         let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
         let release_tracks_only = limit.is_none();
         let release_tracks_count = if limit.is_some() {
+            progress.start_stage();
             let (stream_res, db_res) = tokio::join!(
                 stream_remote_tar_xz_lines(
                     &client,
@@ -1600,6 +1872,7 @@ async fn run_sync(
         } else {
             let archive_path = version_cache_dir.join("release.tar.xz");
             download_file_with_resume(&client, &release_url, &archive_path, release_len).await?;
+            progress.start_stage();
             let (stream_res, db_res) = tokio::join!(
                 stream_local_tar_xz_lines(
                     archive_path.clone(),
@@ -1708,9 +1981,11 @@ async fn main() -> anyhow::Result<()> {
                 artist_len + rg_len + release_len + recording_len,
                 limit,
                 stages,
+                MbStats::default(),
             );
 
             if let Some(path) = artist_path {
+                progress.start_stage();
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
                     stream_local_file_lines(&path, tx, limit, Some(&progress)),
@@ -1724,6 +1999,7 @@ async fn main() -> anyhow::Result<()> {
                 warn!(?dump_dir, "No MusicBrainz artist dump found");
             }
             if let Some(path) = rg_path {
+                progress.start_stage();
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
                     stream_local_file_lines(&path, tx, limit, Some(&progress)),
@@ -1739,6 +2015,7 @@ async fn main() -> anyhow::Result<()> {
             let has_release_dump = release_path.is_some();
             let has_recording_dump = recording_path.is_some();
             if let Some(path) = recording_path {
+                progress.start_stage();
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
                     stream_local_file_lines(&path, tx, limit, Some(&progress)),
@@ -1757,6 +2034,7 @@ async fn main() -> anyhow::Result<()> {
                 warn!(?dump_dir, "No MusicBrainz recording dump found");
             }
             if let Some(path) = release_path {
+                progress.start_stage();
                 let (tx, rx) = mpsc::channel(BATCH_SIZE * 2);
                 let (s, d) = tokio::join!(
                     stream_local_file_lines(&path, tx, limit, Some(&progress)),
@@ -1821,4 +2099,111 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_stat_value_picks_newest_iso_date() {
+        let mut data = HashMap::new();
+        data.insert("2025-12-01".to_string(), 100);
+        data.insert("2026-12-30".to_string(), 3_086_183);
+        data.insert("2026-06-15".to_string(), 2_500_000);
+        let dataset = MbStatDataset { data };
+        assert_eq!(latest_stat_value(&dataset), Some(3_086_183));
+    }
+
+    #[test]
+    fn latest_stat_value_returns_none_for_empty_dataset() {
+        let dataset = MbStatDataset {
+            data: HashMap::new(),
+        };
+        assert_eq!(latest_stat_value(&dataset), None);
+    }
+
+    #[test]
+    fn stage_eta_fields_use_mb_stats_and_rate() {
+        let stats = MbStats {
+            artists: Some(1_000),
+            release_groups: Some(2_000),
+            recordings: Some(4_000),
+            releases: Some(500),
+        };
+        let progress = PgsqlProgress::new(0, None, 4, stats);
+        progress.stage_started_ms.store(1_000, Ordering::Relaxed);
+
+        let (pct, eta, total, rate) = progress.stage_eta_fields("artists", 250, 11_000);
+        assert_eq!(pct.as_deref(), Some("25.0%"));
+        assert_eq!(eta.as_deref(), Some("30s"));
+        assert_eq!(total, Some(1_000));
+        assert_eq!(rate.as_deref(), Some("25/s"));
+    }
+
+    #[test]
+    fn stage_eta_fields_prefer_limit_over_mb_stats() {
+        let stats = MbStats {
+            artists: Some(3_000_000),
+            ..Default::default()
+        };
+        let progress = PgsqlProgress::new(0, Some(200), 4, stats);
+        let (pct, eta, total, rate) = progress.stage_eta_fields("artists", 100, 5_000);
+        assert_eq!(pct.as_deref(), Some("50.0%"));
+        assert_eq!(eta.as_deref(), Some("5s"));
+        assert_eq!(total, Some(200));
+        assert_eq!(rate.as_deref(), Some("20/s"));
+    }
+
+    #[test]
+    fn stage_eta_fields_graceful_without_stats() {
+        let progress = PgsqlProgress::new(1_000, None, 4, MbStats::default());
+        let (pct, eta, total, rate) = progress.stage_eta_fields("artists", 50, 10_000);
+        assert_eq!(pct, None);
+        assert_eq!(eta, None);
+        assert_eq!(total, None);
+        assert_eq!(rate.as_deref(), Some("5/s"));
+    }
+
+    #[test]
+    fn format_count_adds_space_separators() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(4_018), "4 018");
+        assert_eq!(format_count(3_086_183), "3 086 183");
+    }
+
+    #[test]
+    fn format_progress_line_with_and_without_stage_total() {
+        assert_eq!(
+            format_progress_line(
+                "artists",
+                771_545,
+                Some(3_086_183),
+                Some("25.0%"),
+                Some("3m12s"),
+                Some("4 018/s"),
+                Some(("1.4%", "1h42m08s")),
+                192.0,
+            ),
+            "[artists] 25.0% (771 545 / 3 086 183) · 4 018/s · ETA 3m12s | global 1.4% · ETA 1h42m08s"
+        );
+        assert_eq!(
+            format_progress_line(
+                "artists",
+                771_545,
+                None,
+                None,
+                None,
+                Some("4 018/s"),
+                Some(("1.4%", "1h42m08s")),
+                192.0,
+            ),
+            "[artists] 771 545 items · 4 018/s | global 1.4% · ETA 1h42m08s"
+        );
+        assert_eq!(
+            format_progress_line("artists", 500, None, None, None, Some("50/s"), None, 10.0,),
+            "[artists] 500 items · 50/s | elapsed 10s"
+        );
+    }
 }
