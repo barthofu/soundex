@@ -4,8 +4,11 @@ pub mod fingerprints;
 pub mod ingest;
 pub mod submissions;
 
+use std::str::FromStr;
+
+use sqlx::ConnectOptions;
 pub use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 pub async fn connect(database_url: &str) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
@@ -18,6 +21,7 @@ pub async fn connect(database_url: &str) -> Result<PgPool, sqlx::Error> {
 /// Remains crash-safe (no data corruption); at worst the last few hundred ms of committed
 /// batches are replayed on an idempotent re-run.
 pub async fn connect_for_ingest(database_url: &str) -> Result<PgPool, sqlx::Error> {
+    let options = PgConnectOptions::from_str(database_url)?.disable_statement_logging();
     PgPoolOptions::new()
         .max_connections(16)
         .after_connect(|conn, _meta| {
@@ -28,7 +32,7 @@ pub async fn connect_for_ingest(database_url: &str) -> Result<PgPool, sqlx::Erro
                 Ok(())
             })
         })
-        .connect(database_url)
+        .connect_with(options)
         .await
 }
 
